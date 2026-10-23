@@ -71,6 +71,9 @@ export default function ApiPage() {
   const [activeTab, setActiveTab] = useState('openai');
   const [searchParams, setSearchParams] = useSearchParams();
 
+  // custom tab 模型库按 API 来源筛选（all / api-custom-1 / api-custom-2 / api-custom-3）
+  const [customApiFilter, setCustomApiFilter] = useState<string>('all');
+
   // 云端换色独立配置（多条 API，存 localStorage，不混入生成 API）
   const [cloudList, setCloudList] = useState<CloudRecolorConfig[]>(() => getCloudRecolorConfigs());
   const [cloudKeyVisible, setCloudKeyVisible] = useState<Record<string, boolean>>({});
@@ -125,10 +128,11 @@ export default function ApiPage() {
     return allModels.filter(
       (m) =>
         (m.apiType === 'custom' || m.isCustom) &&
+        (customApiFilter === 'all' || m.apiConfigId === customApiFilter) &&
         (m.name.toLowerCase().includes(modelSearch.toLowerCase()) ||
           m.id.toLowerCase().includes(modelSearch.toLowerCase())),
     );
-  }, [allModels, modelSearch]);
+  }, [allModels, modelSearch, customApiFilter]);
 
   const displayModels = activeTab === 'custom' ? customApiModels : filteredModels;
 
@@ -1014,6 +1018,47 @@ export default function ApiPage() {
                           </>
                         )}
                       </div>
+
+                      {/* 多接口共用时按 API 来源筛选（API1/API2/API3） */}
+                      {activeTab === 'custom' && (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-[11px] text-muted-foreground mr-1">按接口筛选：</span>
+                          {(
+                            [
+                              { key: 'all', label: '全部' },
+                              { key: 'api-custom-1', label: 'API 1' },
+                              { key: 'api-custom-2', label: 'API 2' },
+                              { key: 'api-custom-3', label: 'API 3' },
+                            ] as { key: string; label: string }[]
+                          ).map((opt) => {
+                            const count =
+                              opt.key === 'all'
+                                ? allModels.filter((m) => m.apiType === 'custom' || m.isCustom).length
+                                : allModels.filter((m) => (m.apiType === 'custom' || m.isCustom) && m.apiConfigId === opt.key).length;
+                            const isActive = customApiFilter === opt.key;
+                            return (
+                              <button
+                                key={opt.key}
+                                onClick={() => setCustomApiFilter(opt.key)}
+                                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full border text-xs transition-colors ${
+                                  isActive
+                                    ? 'border-primary bg-primary/10 text-primary font-medium'
+                                    : 'border-border/60 bg-card text-muted-foreground hover:bg-muted/40'
+                                }`}
+                              >
+                                {opt.label}
+                                <span
+                                  className={`text-[10px] rounded-full px-1 ${
+                                    isActive ? 'bg-primary/15 text-primary' : 'bg-muted text-muted-foreground'
+                                  }`}
+                                >
+                                  {count}
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
 
                       {/* Model Grid */}
                       {verifyWarning && (
