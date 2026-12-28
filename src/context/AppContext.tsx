@@ -1053,7 +1053,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const debugPrefix = `[生成调试 #${task.index}]`;
     // eslint-disable-next-line no-console
     logger.info(`${debugPrefix} ========== 开始生成 ==========`);
-      logger.info(`${debugPrefix} 📌 版本标记: v1.3.2-gpt25-fix`);
+      logger.info(`${debugPrefix} 📌 版本标记: v1.6.0-nas-sync`);
     // eslint-disable-next-line no-console
     logger.info(`${debugPrefix} 任务ID:`, String(task.id));
     // eslint-disable-next-line no-console
