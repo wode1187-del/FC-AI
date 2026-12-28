@@ -48,9 +48,11 @@ import {
   pullRemoteConfig,
   pushRemoteConfig,
   remoteHasMeaningfulData,
+  CONFIG_BUNDLE_APP_ID,
 } from '@/lib/remoteConfig';
-import type { RemoteConfigPayload, RemoteSyncState } from '@/lib/remoteConfig';
+import type { RemoteConfigPayload, RemoteSyncState, ConfigBundle } from '@/lib/remoteConfig';
 import { getCloudRecolorConfigs, saveCloudRecolorConfigs } from '@/lib/cloudRecolor';
+import type { CloudRecolorConfig } from '@/lib/cloudRecolor';
 
 // Storage keys
 
@@ -259,6 +261,10 @@ interface AppContextType {
     pushNow: () => Promise<boolean>;
     pullNow: () => Promise<void>;
   };
+
+  // 配置导入 / 导出（API + 模型 + 预设，含明文 Key）
+  exportConfigBundle: () => ConfigBundle;
+  importConfigBundle: (input: unknown) => { applied: string[]; skipped: string[] };
 }
 
 const AppContext = createContext<AppContextType | null>(null);
@@ -541,6 +547,81 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     pushNow: remotePushNow,
     pullNow: remotePullNow,
   }), [remoteEnabled, remoteBaseUrl, remoteSyncState, remoteLastSyncAt, remoteSyncError, remotePushNow, remotePullNow]);
+
+  // ---- 配置导入 / 导出：把 API 配置、模型、参数预设整体打包成 JSON ----
+  const exportConfigBundle = useCallback((): ConfigBundle => ({
+    app: CONFIG_BUNDLE_APP_ID,
+    version: 1,
+    updatedAt: new Date().toISOString(),
+    exportedAt: new Date().toISOString(),
+    apiConfigs,
+    customLoadedModels,
+    activeModels,
+    textOptimizeConfig,
+    cloudRecolorConfigs: getCloudRecolorConfigs(),
+    presets,
+    customPresets: safeParse<unknown[]>(scopedStorage.getItem('fc_ai_custom_presets_v1'), []),
+    presetFavorites: safeParse<unknown[]>(scopedStorage.getItem('fc_ai_preset_favorites_v1'), []),
+  }), [apiConfigs, customLoadedModels, activeModels, textOptimizeConfig, presets]);
+
+  const importConfigBundle = useCallback((input: unknown): { applied: string[]; skipped: string[] } => {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+      throw new Error('文件内容不是有效的配置对象');
+    }
+    // 兼容两种来源：完整导出包（有 app 字段）与 NAS 同步包
+    const bundle = input as Partial<ConfigBundle>;
+    const applied: string[] = [];
+    const skipped: string[] = [];
+
+    if (Array.isArray(bundle.apiConfigs) && bundle.apiConfigs.length > 0) {
+      setApiConfigsState(mergeRemoteApiConfigs(bundle.apiConfigs as IApiConfig[], MOCK_API_CONFIGS));
+      applied.push(`接口配置 ${bundle.apiConfigs.length} 项`);
+    } else {
+      skipped.push('接口配置');
+    }
+
+    if (Array.isArray(bundle.customLoadedModels) && bundle.customLoadedModels.length > 0) {
+      setCustomLoadedModels((bundle.customLoadedModels as IModel[]).map(healGptImageHighTierParams));
+      applied.push(`模型 ${bundle.customLoadedModels.length} 个`);
+    } else {
+      skipped.push('模型库');
+    }
+
+    if (Array.isArray(bundle.activeModels) && bundle.activeModels.length > 0) {
+      setActiveModelsState((bundle.activeModels as IModel[]).filter((m) => m && m.id));
+      applied.push(`启用模型 ${bundle.activeModels.length} 个`);
+    }
+
+    if (bundle.textOptimizeConfig && typeof bundle.textOptimizeConfig === 'object') {
+      setTextOptimizeConfig((prev) => ({ ...prev, ...(bundle.textOptimizeConfig as ITextOptimizeConfig) }));
+      applied.push('提示词优化 API');
+    }
+
+    if (Array.isArray(bundle.cloudRecolorConfigs) && bundle.cloudRecolorConfigs.length > 0) {
+      saveCloudRecolorConfigs(bundle.cloudRecolorConfigs as CloudRecolorConfig[]);
+      applied.push(`云端换色 API ${bundle.cloudRecolorConfigs.length} 条`);
+    }
+
+    if (Array.isArray(bundle.presets) && bundle.presets.length > 0) {
+      setPresets(bundle.presets as IPreset[]);
+      applied.push(`参数预设 ${bundle.presets.length} 个`);
+    }
+
+    if (Array.isArray(bundle.customPresets)) {
+      scopedStorage.setItem('fc_ai_custom_presets_v1', JSON.stringify(bundle.customPresets));
+      applied.push('自定义预设');
+    }
+
+    if (Array.isArray(bundle.presetFavorites)) {
+      scopedStorage.setItem('fc_ai_preset_favorites_v1', JSON.stringify(bundle.presetFavorites));
+      applied.push('预设收藏');
+    }
+
+    if (applied.length === 0) {
+      throw new Error('文件里没有可导入的内容（确认是本工作台导出的配置文件）');
+    }
+    return { applied, skipped };
+  }, []);
 
   // ---- Computed ----
   const currentProject = useMemo(
@@ -4159,6 +4240,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     generateVideoTask,
     applyFeature,
     remoteSync,
+    exportConfigBundle,
+    importConfigBundle,
   }), [
     projects, currentProjectId, currentProject, setCurrentProjectId,
     addProject, renameProject, deleteProject, duplicateProject, toggleShareProject,
@@ -4169,6 +4252,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     presets, applyPreset, savePreset, duplicatePreset,
     textOptimizeConfig, updateTextOptimizeConfig, addTextOptimizeModel, removeTextOptimizeModel,
     remoteSync,
+    exportConfigBundle, importConfigBundle,
   ]);
 
   return <AppContext.Provider value={value}>{children}</AppContext.Provider>;

@@ -66,3 +66,5 @@ deploy/nas/FC-AI/
 # 站点压缩包同样是构建产物（97MB），只保留源目录与配置
 deploy/nas/*.zip
 
+
+.devlog.txt

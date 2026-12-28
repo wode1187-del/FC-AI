@@ -1,6 +1,6 @@
-import { useState, useMemo, useCallback, useEffect } from 'react';
+import { useState, useMemo, useCallback, useEffect, useRef } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { Search, Plus, Check, Copy, Eye, EyeOff, RefreshCw, X, AlertTriangle, Sparkles, Trash2 } from 'lucide-react';
+import { Search, Plus, Check, Copy, Eye, EyeOff, RefreshCw, X, AlertTriangle, Sparkles, Trash2, Download, Upload } from 'lucide-react';
 import { toast } from 'sonner';
 import { useApp } from '@/context/AppContext';
 import { getCloudRecolorConfigs, saveCloudRecolorConfigs, addCloudRecolorConfig, removeCloudRecolorConfig, setActiveCloudRecolorConfig, type CloudRecolorConfig } from '@/lib/cloudRecolor';
@@ -61,6 +61,8 @@ export default function ApiPage() {
     removeTextOptimizeModel,
     loadTextOptimizeModels,
     remoteSync,
+    exportConfigBundle,
+    importConfigBundle,
   } = useApp();
 
   // 提示词优化 Tab 表单状态
@@ -224,6 +226,44 @@ export default function ApiPage() {
     }
   }, [remoteSync.state]);
 
+  // 配置导入 / 导出
+  const importFileRef = useRef<HTMLInputElement>(null);
+
+  const handleExportConfig = useCallback(() => {
+    try {
+      const bundle = exportConfigBundle();
+      const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `fc-ai-config-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+      toast.success('已导出配置（文件含明文 API Key，请妥善保管）');
+    } catch (e) {
+      toast.error(`导出失败：${e instanceof Error ? e.message : String(e)}`);
+    }
+  }, [exportConfigBundle]);
+
+  const handleImportFile = useCallback(async (file: File | null) => {
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      const { applied, skipped } = importConfigBundle(parsed);
+      toast.success(`已导入：${applied.join('、')}${skipped.length ? `（未包含：${skipped.join('、')}）` : ''}`);
+      if (applied.some((item) => item.includes('预设') || item.includes('收藏'))) {
+        toast.info('自定义预设与收藏需刷新页面后生效');
+      }
+    } catch (e) {
+      toast.error(`导入失败：${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      if (importFileRef.current) importFileRef.current.value = '';
+    }
+  }, [importConfigBundle]);
+
   return (
     <div className="min-h-[calc(100vh-56px)] bg-background p-6">
       <div className="max-w-6xl mx-auto space-y-6">
@@ -295,6 +335,42 @@ export default function ApiPage() {
                 当前未启用 NAS 同步（本地 dev 环境默认关闭，生产构建会自动指向本机 :25081）。
               </p>
             )}
+          </CardContent>
+        </Card>
+
+        {/* 配置导入 / 导出 */}
+        <Card className="border-border/60">
+          <CardHeader className="pb-3">
+            <div className="flex items-center gap-2">
+              <CardTitle className="text-base">配置导入 / 导出</CardTitle>
+              <Badge variant="outline" className="text-[10px] h-5">迁移 · 备份</Badge>
+            </div>
+            <CardDescription>
+              把「接口配置（含 Key）+ 模型库 + 启用模型 + 提示词优化 + 云端换色 + 参数预设」打包成一个 JSON 文件，
+              可拷到另一台电脑导入，也可留作备份。
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-3">
+            <div className="flex flex-wrap gap-2">
+              <Button size="sm" onClick={handleExportConfig}>
+                <Download className="size-3.5 mr-1" />
+                导出配置文件
+              </Button>
+              <Button size="sm" variant="outline" onClick={() => importFileRef.current?.click()}>
+                <Upload className="size-3.5 mr-1" />
+                导入配置文件
+              </Button>
+              <input
+                ref={importFileRef}
+                type="file"
+                accept=".json,application/json"
+                className="hidden"
+                onChange={(e) => { void handleImportFile(e.target.files?.[0] ?? null); }}
+              />
+            </div>
+            <p className="text-[11px] text-amber-600 dark:text-amber-300/90">
+              导出文件包含明文 API Key，请勿发给他人或放在公共网盘；导入会覆盖同名接口的地址与密钥，建议先导出一份现配置再导入。
+            </p>
           </CardContent>
         </Card>
 

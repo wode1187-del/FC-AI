@@ -10,7 +10,7 @@
  * 为什么不用同源 /api 反代：站点是烤进 nginx 镜像的，改一次配置就要重建镜像；
  * 单独的 25081 端口 + CORS 只需要起一个容器，升级前端不影响同步服务。
  */
-import type { IApiConfig, IModel, ITextOptimizeConfig } from '@/data/models';
+import type { IApiConfig, IModel, IPreset, ITextOptimizeConfig } from '@/data/models';
 import type { CloudRecolorConfig } from '@/lib/cloudRecolor';
 
 export interface RemoteConfigPayload {
@@ -22,6 +22,20 @@ export interface RemoteConfigPayload {
   textOptimizeConfig?: ITextOptimizeConfig;
   cloudRecolorConfigs?: CloudRecolorConfig[];
 }
+
+/** 导入 / 导出用的完整配置包（比同步包多带参数预设） */
+export interface ConfigBundle extends RemoteConfigPayload {
+  app: 'fc-ai-image-workbench';
+  exportedAt: string;
+  pageVersion?: string;
+  presets?: IPreset[];
+  /** TaskTable 内的自定义预设（fc_ai_custom_presets_v1） */
+  customPresets?: unknown[];
+  /** TaskTable 内的预设收藏（fc_ai_preset_favorites_v1） */
+  presetFavorites?: unknown[];
+}
+
+export const CONFIG_BUNDLE_APP_ID = 'fc-ai-image-workbench';
 
 /** 默认端口，与 NAS 上 fc-ai-config 容器的 -p 25081:8080 对应 */
 const DEFAULT_PORT = 25081;
