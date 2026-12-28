@@ -6,8 +6,9 @@
 # 站点必须「烤进镜像」，直接挂载目录会因 UGOS ACL 报 403（详见部署说明.md）。
 set -eu
 VER=${VER:-1.2}
-ZIP=/volume1/FC-AI-site.zip
-WORK=/volume1/docker/fc-ai
+ZIP=${ZIP:-/volume1/FC-AI-site.zip}
+CSZIP=${CSZIP:-/volume1/config-server.zip}
+WORK=${WORK:-/volume1/docker/fc-ai}
 
 die() { echo "❌ $*"; exit 1; }
 extract() {  # extract <zip> <dest>
@@ -45,10 +46,10 @@ docker rm -f fc-ai-workbench 2>/dev/null || true
 docker run -d --name fc-ai-workbench --restart unless-stopped -p 25080:80 "fc-ai-site:$VER"
 
 echo "⑥ 部署 NAS 配置服务（25081，需要 /volume1/config-server.zip）"
-if [ -f /volume1/config-server.zip ]; then
+if [ -f "$CSZIP" ]; then
   rm -rf "$WORK/config-server"
   mkdir -p "$WORK/config-server"
-  extract /volume1/config-server.zip "$WORK/config-server"
+  extract "$CSZIP" "$WORK/config-server"
   SRCDIR="$WORK/config-server"
   [ -f "$SRCDIR/server.mjs" ] || SRCDIR="$WORK/config-server/config-server"
   [ -f "$SRCDIR/server.mjs" ] || die "config-server.zip 里没有 server.mjs"
@@ -60,7 +61,7 @@ if [ -f /volume1/config-server.zip ]; then
   curl -s http://127.0.0.1:25081/health || echo "(未响应，稍后手动 curl 一次)"
   echo
 else
-  echo "⏭ 跳过：/volume1/config-server.zip 不存在（只部署站点也能用，导入导出不依赖它）"
+  echo "⏭ 跳过：$CSZIP 不存在（只部署站点也能用，导入导出不依赖它）"
 fi
 
 echo "⑦ 自检"
