@@ -69,4 +69,3 @@ deploy/nas/*.zip
 
 .devlog.txt
 
-deploy/nas/fc-deploy.sh
