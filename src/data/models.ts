@@ -113,6 +113,31 @@ export interface ITask {
   cloudPrompt?: string;
   /** Seedream 换色：衣服区域 bbox（归一化 0-999，格式 "x1 y1 x2 y2"，留空=全图+强约束） */
   seedreamBBox?: string;
+  /** gpt-image-2.6：规划复杂度 low/medium/high（不传=官方默认 high，仅 2.6 生效） */
+  complexity?: 'low' | 'medium' | 'high';
+  /** gpt-image-2.6：输出格式 png/jpeg/webp/gif（文生图另有 svg），仅 2.6 生效 */
+  outputFormat?: 'png' | 'jpeg' | 'webp' | 'gif' | 'svg';
+  /** gpt-image-2.6：输出压缩 0-100（仅 jpeg/webp 生效） */
+  outputCompression?: number;
+  /** gpt-image-2.6：GIF 帧数 2-16（默认 9） */
+  frameCount?: number;
+  /** gpt-image-2.6：GIF 每帧时长毫秒（默认 200） */
+  frameDurationMs?: number;
+  /** gpt-image-2.6：撰写 SVG 的文本模型（仅 outputFormat=svg 且文生图生效） */
+  svgModel?: string;
+  /** gpt-image-2.5/2.6 编辑标注层：透明 PNG dataURL，圈出要修改的区域（edits 端 markup 字段） */
+  markupDataUrl?: string;
+  /** gpt-image-2.6：最近一次生成的 usage（token 与估算费用，仅 2.6 采集，用于核对扣费） */
+  lastUsage?: {
+    inputTokens: number;
+    outputTokens: number;
+    totalTokens: number;
+    textTokens?: number;
+    imageTokens?: number;
+    costUsd: number;
+  };
+  /** gpt-image-2.6：上游返回的 revised_prompt（如返回） */
+  revisedPrompt?: string;
 }
 
 // API 配置
@@ -439,6 +464,74 @@ export const MOCK_API_CONFIGS: IApiConfig[] = [
 
 // 分辨率映射表（用于ratio解析）
 export const MODEL_RESOLUTIONS: Record<string, string[]> = {
+  'gpt-image-2.6-flare': [
+    '自适应尺寸',
+    '自由尺寸（由模型决定）',
+    '1K · 1:1 正方形 · 1024×1024',
+    '1K · 3:4 竖版 · 768×1024',
+    '1K · 4:3 横版 · 1024×768',
+    '1K · 16:9 宽屏 · 1280×720',
+    '1K · 9:16 竖屏 · 720×1280',
+    '1K · 3:2 经典 · 1536×1024',
+    '1K · 2:3 竖版经典 · 1024×1536',
+    '1K · 4:5 社交 · 1024×1280',
+    '1K · 5:4 近方 · 1280×1024',
+    '1K · 21:9 超宽 · 1680×720',
+    '2K · 1:1 正方形 · 2048×2048',
+    '2K · 3:4 竖版 · 1536×2048',
+    '2K · 4:3 横版 · 2048×1536',
+    '2K · 16:9 宽屏 · 2048×1152',
+    '2K · 9:16 竖屏 · 1152×2048',
+    '2K · 3:2 经典 · 2304×1536',
+    '2K · 2:3 竖版经典 · 1536×2304',
+    '2K · 4:5 社交 · 1536×1920',
+    '2K · 5:4 近方 · 1920×1536',
+    '2K · 21:9 超宽 · 2688×1152',
+    '4K · 1:1 正方形 · 2880×2880',
+    '4K · 3:4 竖版 · 2480×3312',
+    '4K · 4:3 横版 · 3312×2480',
+    '4K · 16:9 宽屏 · 3840×2160',
+    '4K · 9:16 竖屏 · 2160×3840',
+    '4K · 3:2 经典 · 3504×2336',
+    '4K · 2:3 竖版经典 · 2336×3504',
+    '4K · 4:5 社交 · 2560×3200',
+    '4K · 5:4 近方 · 3200×2560',
+    '4K · 21:9 超宽 · 3840×1648',
+    ],
+  'gpt-image-2.6-sunburst': [
+    '自适应尺寸',
+    '自由尺寸（由模型决定）',
+    '1K · 1:1 正方形 · 1024×1024',
+    '1K · 3:4 竖版 · 768×1024',
+    '1K · 4:3 横版 · 1024×768',
+    '1K · 16:9 宽屏 · 1280×720',
+    '1K · 9:16 竖屏 · 720×1280',
+    '1K · 3:2 经典 · 1536×1024',
+    '1K · 2:3 竖版经典 · 1024×1536',
+    '1K · 4:5 社交 · 1024×1280',
+    '1K · 5:4 近方 · 1280×1024',
+    '1K · 21:9 超宽 · 1680×720',
+    '2K · 1:1 正方形 · 2048×2048',
+    '2K · 3:4 竖版 · 1536×2048',
+    '2K · 4:3 横版 · 2048×1536',
+    '2K · 16:9 宽屏 · 2048×1152',
+    '2K · 9:16 竖屏 · 1152×2048',
+    '2K · 3:2 经典 · 2304×1536',
+    '2K · 2:3 竖版经典 · 1536×2304',
+    '2K · 4:5 社交 · 1536×1920',
+    '2K · 5:4 近方 · 1920×1536',
+    '2K · 21:9 超宽 · 2688×1152',
+    '4K · 1:1 正方形 · 2880×2880',
+    '4K · 3:4 竖版 · 2480×3312',
+    '4K · 4:3 横版 · 3312×2480',
+    '4K · 16:9 宽屏 · 3840×2160',
+    '4K · 9:16 竖屏 · 2160×3840',
+    '4K · 3:2 经典 · 3504×2336',
+    '4K · 2:3 竖版经典 · 2336×3504',
+    '4K · 4:5 社交 · 2560×3200',
+    '4K · 5:4 近方 · 3200×2560',
+    '4K · 21:9 超宽 · 3840×1648',
+    ],
   'gpt-image-2.5-flare': [
     '自适应尺寸',
     '自由尺寸（由模型决定）',
@@ -913,6 +1006,22 @@ export function getResolutionGroups(resolutions: string[]): { label: string; ite
 
 // 质量选项映射（按模型API特性）
 export const MODEL_QUALITIES: Record<string, string[]> = {
+  'gpt-image-2.6-flare': [
+    'Max（最高精度）',
+    'XHigh（超高精度）',
+    'High（高质量）',
+    'Medium（中等质量）',
+    'Low（低质量）',
+    'Auto（自动选择）',
+    ],
+  'gpt-image-2.6-sunburst': [
+    'Max（最高精度）',
+    'XHigh（超高精度）',
+    'High（高质量）',
+    'Medium（中等质量）',
+    'Low（低质量）',
+    'Auto（自动选择）',
+    ],
   'gpt-image-2.5-flare': [
     'Max（最高精度）',
     'XHigh（超高精度）',
@@ -1005,6 +1114,8 @@ export const MODEL_QUALITIES: Record<string, string[]> = {
 
 // 模型背景选项配置（gpt-image 2.5 系列支持透明背景）
 export const MODEL_BACKGROUNDS: Record<string, string[]> = {
+  'gpt-image-2.6-flare': ['Auto（自动）', 'Opaque（不透明）', 'Transparent（透明，仅支持PNG）'],
+  'gpt-image-2.6-sunburst': ['Auto（自动）', 'Opaque（不透明）', 'Transparent（透明，仅支持PNG）'],
   'gpt-image-2.5-flare': ['Auto（自动）', 'Opaque（不透明）', 'Transparent（透明，仅支持PNG）'],
   'gpt-image-2.5-sunburst': ['Auto（自动）', 'Opaque（不透明）', 'Transparent（透明，仅支持PNG）'],
 };

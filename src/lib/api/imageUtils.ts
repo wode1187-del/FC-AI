@@ -89,6 +89,40 @@ export const maskDataUrlToFile = async (dataUrl: string): Promise<File> => {
   return new File([bytes], 'user-mask.png', { type: mime });
 };
 
+/**
+ * 用户蒙版（白=要改，透明=保留）→ OpenAI/2.6 语义（透明=要改，不透明=保留）。
+ * 仅 gpt-image-2.6 的 edits 使用；本地 MaskEditor 的白色涂抹区在这里翻成 alpha=0。
+ */
+export const maskDataUrlToOpenAIFile = async (dataUrl: string): Promise<File> => {
+  const img = new Image();
+  await new Promise<void>((resolve, reject) => {
+    img.onload = () => resolve();
+    img.onerror = () => reject(new Error('蒙版图片加载失败'));
+    img.src = dataUrl;
+  });
+  const canvas = document.createElement('canvas');
+  canvas.width = img.naturalWidth || img.width;
+  canvas.height = img.naturalHeight || img.height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('无法创建 canvas 上下文');
+  ctx.drawImage(img, 0, 0);
+  const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  const px = imageData.data;
+  for (let i = 0; i < px.length; i += 4) {
+    const painted = px[i + 3] > 128; // 白色涂抹区域 = 要重绘
+    if (painted) {
+      px[i] = 0; px[i + 1] = 0; px[i + 2] = 0; px[i + 3] = 0;       // 要改 → 透明
+    } else {
+      px[i] = 0; px[i + 1] = 0; px[i + 2] = 0; px[i + 3] = 255;     // 保留 → 不透明
+    }
+  }
+  ctx.putImageData(imageData, 0, 0);
+  const blob = await new Promise<Blob>((resolve, reject) => {
+    canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('蒙版导出失败'))), 'image/png');
+  });
+  return new File([blob], 'user-mask-2.6.png', { type: 'image/png' });
+};
+
 /** 读取图片文件的原始宽高 */
 export const getImageNaturalSize = (file: File): Promise<{ width: number; height: number }> => {
   return new Promise((resolve, reject) => {

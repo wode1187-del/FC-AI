@@ -17,6 +17,7 @@ interface ImageLightboxProps {
   downloadName?: string;
   onDownloadJpg?: () => void;
   onDownloadPng?: () => void;
+  onDownloadOriginal?: () => void;
   downloadedJpg?: boolean;
   downloadedPng?: boolean;
   showUseAsReference?: boolean;
@@ -36,6 +37,7 @@ export default function ImageLightbox({
   downloadName,
   onDownloadJpg,
   onDownloadPng,
+  onDownloadOriginal,
   downloadedJpg,
   downloadedPng,
   showUseAsReference,
@@ -219,7 +221,7 @@ export default function ImageLightbox({
               <span>{format(createdAt, 'MM-dd HH:mm')}</span>
             </>
           )}
-          {showDownload && (onDownloadJpg || onDownloadPng) && (
+          {showDownload && (onDownloadJpg || onDownloadPng || onDownloadOriginal) && (
             <div className="ml-2 flex items-center gap-1">
               {onDownloadJpg && (
                 <Button
@@ -247,6 +249,21 @@ export default function ImageLightbox({
                 >
                   <Download className="size-3.5 mr-1" />
                   下载 PNG
+                </Button>
+              )}
+              {onDownloadOriginal && (
+                <Button
+                  variant="default"
+                  size="sm"
+                  className="h-7 text-xs border-0 bg-white/15 hover:bg-white/25 text-white"
+                  title="按生成时的原始格式下载（WebP/GIF/SVG 不重编码）"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onDownloadOriginal();
+                  }}
+                >
+                  <Download className="size-3.5 mr-1" />
+                  下载原图
                 </Button>
               )}
             </div>

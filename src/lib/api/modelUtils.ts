@@ -41,6 +41,9 @@ export function matchModelPresetKey(modelIdOrName: string): string | null {
   if (lower.includes('gemini-3.1-flash') || lower.includes('gemini-3-flash') || lower.includes('gemini3flash')) return 'nano-banana-2';
   if (lower.includes('nano-banana') || lower.includes('nanobanana') || lower.includes('爆炸香蕉')) return 'nano-banana-2';
   if (lower.includes('gemini')) return 'nano-banana-2';
+  if (lower.includes('gpt-image-2.6-flare') || lower.includes('gpt-image-2-6-flare')) return 'gpt-image-2.6-flare';
+  if (lower.includes('gpt-image-2.6-sunburst') || lower.includes('gpt-image-2-6-sunburst')) return 'gpt-image-2.6-sunburst';
+  if (lower.includes('gpt-image-2.6') || lower.includes('gpt-image-2-6')) return 'gpt-image-2.6-flare';
   if (lower.includes('gpt-image-2.5-flare') || lower.includes('gpt-image-2-5-flare') || lower.includes('2.5-flare')) return 'gpt-image-2.5-flare';
   if (lower.includes('gpt-image-2.5-sunburst') || lower.includes('gpt-image-2-5-sunburst') || lower.includes('2.5-sunburst')) return 'gpt-image-2.5-sunburst';
   if (lower.includes('gpt-image-2.5') || lower.includes('gpt-image-2-5')) return 'gpt-image-2.5-flare';
@@ -118,6 +121,14 @@ export function matchPresetKeyForModel(modelId: string, modelName: string): stri
   if (lower.includes('gemini-3.1-flash') || lower.includes('gemini-3-flash')) return 'nano-banana-2';
   if (lower.includes('nano-banana') || lower.includes('nanobanana') || lower.includes('爆炸香蕉')) return 'nano-banana-2';
   if (lower.includes('gemini')) return 'nano-banana-2';
+  // gpt-image 2.5 / 2.6 变体（flare / sunburst）：必须排在 gpt-image 兜底之前，
+  // 否则模型库加载时会被统一识别成 gpt-image-2，导致分辨率/质量档位取不到对应参数
+  if (lower.includes('gpt-image-2.6-flare') || lower.includes('gpt-image-2-6-flare')) return 'gpt-image-2.6-flare';
+  if (lower.includes('gpt-image-2.6-sunburst') || lower.includes('gpt-image-2-6-sunburst')) return 'gpt-image-2.6-sunburst';
+  if (lower.includes('gpt-image-2.6') || lower.includes('gpt-image-2-6')) return 'gpt-image-2.6-flare';
+  if (lower.includes('gpt-image-2.5-flare') || lower.includes('gpt-image-2-5-flare') || lower.includes('2.5-flare')) return 'gpt-image-2.5-flare';
+  if (lower.includes('gpt-image-2.5-sunburst') || lower.includes('gpt-image-2-5-sunburst') || lower.includes('2.5-sunburst')) return 'gpt-image-2.5-sunburst';
+  if (lower.includes('gpt-image-2.5') || lower.includes('gpt-image-2-5')) return 'gpt-image-2.5-flare';
   if (lower.includes('gpt-image')) return 'gpt-image-2';
   if (lower.includes('jimeng') || lower.includes('ji-meng') || lower.includes('即梦')) return 'jimeng-5.0';
   if (lower.includes('flux-1-1-pro') || lower.includes('flux-1.1-pro') || lower.includes('flux1.1pro')) return 'flux-1.1-pro';

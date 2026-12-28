@@ -60,3 +60,9 @@ backups
 # API 测试脚本（含密钥，禁止提交）
 _inpaint_test/
 
+
+# NAS 部署产物（205MB 静态包，不入库）
+deploy/nas/FC-AI/
+# 站点压缩包同样是构建产物（97MB），只保留源目录与配置
+deploy/nas/*.zip
+

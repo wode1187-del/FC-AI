@@ -60,6 +60,7 @@ export default function ApiPage() {
     addTextOptimizeModel,
     removeTextOptimizeModel,
     loadTextOptimizeModels,
+    remoteSync,
   } = useApp();
 
   // 提示词优化 Tab 表单状态
@@ -211,6 +212,18 @@ export default function ApiPage() {
     return filteredModels.length;
   }, [activeTab, filteredModels.length, customApiModels.length]);
 
+  const remoteSyncStateText = useMemo(() => {
+    switch (remoteSync.state) {
+      case 'disabled': return '未启用';
+      case 'idle': return '待同步';
+      case 'pulling': return '拉取中';
+      case 'syncing': return '上传中';
+      case 'ok': return '已同步';
+      case 'error': return '同步失败';
+      default: return '';
+    }
+  }, [remoteSync.state]);
+
   return (
     <div className="min-h-[calc(100vh-56px)] bg-background p-6">
       <div className="max-w-6xl mx-auto space-y-6">
@@ -225,6 +238,65 @@ export default function ApiPage() {
         <div className="rounded-md border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-[11px] text-amber-700 dark:text-amber-300/90">
           安全提示：密钥以明文保存在本机浏览器（localStorage），本机其他程序可能读取到。请勿在公共/共享电脑配置，离开前请清空密钥。
         </div>
+
+        {/* NAS 配置同步 */}
+        <Card className="border-border/60">
+          <CardHeader className="pb-3">
+            <div className="flex items-center gap-2">
+              <CardTitle className="text-base">NAS 配置同步</CardTitle>
+              <Badge
+                variant="outline"
+                className={
+                  remoteSync.state === 'ok'
+                    ? 'text-[10px] h-5 border-emerald-500/40 text-emerald-600'
+                    : remoteSync.state === 'error'
+                      ? 'text-[10px] h-5 border-destructive/40 text-destructive'
+                      : 'text-[10px] h-5'
+                }
+              >
+                {remoteSyncStateText}
+              </Badge>
+            </div>
+            <CardDescription>
+              API 配置自动存一份到 NAS：换电脑、换浏览器、清缓存后打开工作台会自动拉回，不用重新填 Key。
+              只同步「接口配置 + 已验证模型 + 提示词优化 + 云端换色」，不同步任务记录。
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-3">
+            <div className="text-xs text-muted-foreground space-y-1">
+              <div>
+                同步地址：<span className="font-mono">{remoteSync.url || '未启用'}</span>
+              </div>
+              <div>
+                最近同步：{remoteSync.lastSyncAt ? new Date(remoteSync.lastSyncAt).toLocaleString() : '—'}
+              </div>
+              {remoteSync.error && <div className="text-destructive">错误：{remoteSync.error}</div>}
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <Button
+                size="sm"
+                onClick={() => { void remoteSync.pushNow(); }}
+                disabled={!remoteSync.enabled || remoteSync.state === 'syncing'}
+              >
+                <RefreshCw className={`size-3.5 mr-1 ${remoteSync.state === 'syncing' ? 'animate-spin' : ''}`} />
+                立即上传到 NAS
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => { void remoteSync.pullNow(); }}
+                disabled={!remoteSync.enabled || remoteSync.state === 'pulling'}
+              >
+                从 NAS 拉取
+              </Button>
+            </div>
+            {!remoteSync.enabled && (
+              <p className="text-[11px] text-amber-600 dark:text-amber-300/90">
+                当前未启用 NAS 同步（本地 dev 环境默认关闭，生产构建会自动指向本机 :25081）。
+              </p>
+            )}
+          </CardContent>
+        </Card>
 
         <Card className="border-border/60">
           <CardHeader className="pb-4">

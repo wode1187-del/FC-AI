@@ -88,6 +88,7 @@ import ImageEditor from '@/components/ImageEditor';
 import MaskEditor from '@/components/MaskEditor';
 import { runRecolorLocal } from '@/lib/recolor';
 import { runCloudRecolor, runSeedreamRecolor, getCloudRecolorConfig } from '@/lib/cloudRecolor';
+import { downloadOriginalImage, extFromMime } from '@/lib/api/downloadUtils';
 import { useApp } from '@/context/AppContext';
 import { isVideoModel, getFeatureTemplate, getVideoDurationLimit } from '@/data/featureTemplates';
 import { VIDEO_PROMPT_PRESETS, IMAGE_PROMPT_PRESETS } from '@/data/promptPresets';
@@ -1255,6 +1256,8 @@ export default function TaskTable() {
   const [imgReloadKeys, setImgReloadKeys] = useState<Record<string, number>>({});
   // 结果图加载完成状态（key = img.id, value = true 表示已加载完成）
   const [imgLoaded, setImgLoaded] = useState<Record<string, boolean>>({});
+  // 结果图真实像素尺寸（key = img.id）：上游返回的实际宽高，用于核对是否与请求比例一致
+  const [imgSizes, setImgSizes] = useState<Record<string, { w: number; h: number }>>({});
 
   const [dragOverTaskId, setDragOverTaskId] = useState<string | null>(null);
   const [isFolderDrag, setIsFolderDrag] = useState(false);
@@ -1853,25 +1856,51 @@ export default function TaskTable() {
       markResultDownloaded(taskId, resultId, format);
       toast.success(`已下载 ${format.toUpperCase()}`);
     } catch (err) {
-      // 兜底：尝试直接 fetch 下载原始图片
+      // 兜底：fetch 原始字节下载。这里不改内容格式，文件名必须跟随真实类型，
+      // 否则会出现“文件叫 .jpg、内容其实是 webp/gif/svg”导致打不开/格式不符。
       try {
         const res = await fetch(imageUrl);
         const blob = await res.blob();
+        const realExt = extFromMime(blob.type, imageUrl);
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
-        a.download = fileName;
+        a.download = `FC-ai_#${taskIndex}_${resultIndex + 1}.${realExt}`;
         document.body.appendChild(a);
         a.click();
         document.body.removeChild(a);
         setTimeout(() => URL.revokeObjectURL(url), 1000);
         markResultDownloaded(taskId, resultId, format);
-        toast.success(`已下载 ${format.toUpperCase()}`);
+        toast.success(`已下载（原始格式 ${realExt.toUpperCase()}）`);
       } catch {
         toast.error('下载失败，请右键图片另存为');
       }
     }
   }, [markResultDownloaded]);
+
+  // 原样下载结果图：保留生成时的真实格式（webp / gif / svg / png / jpeg），不重编码
+  const handleDownloadOriginal = useCallback(async (
+    imageUrl: string,
+    taskIndex: number,
+    resultIndex: number,
+  ) => {
+    const baseName = `FC-ai_#${taskIndex}_${resultIndex + 1}`;
+    try {
+      const ext = await downloadOriginalImage(imageUrl, baseName);
+      toast.success(`已下载原图（${ext.toUpperCase()}）`);
+    } catch {
+      // dataURL / 跨域兜底：直接用链接原样保存
+      const a = document.createElement('a');
+      a.href = imageUrl;
+      a.download = `${baseName}.${extFromMime(undefined, imageUrl)}`;
+      a.target = '_blank';
+      a.rel = 'noreferrer';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      toast.success('已下载原图');
+    }
+  }, []);
 
   // 下载/转存视频结果（防 30 天过期丢失）
   const handleDownloadVideo = useCallback(async (taskIndex: number, url: string, resultIndex: number) => {
@@ -2695,7 +2724,7 @@ export default function TaskTable() {
                           }}
                           disabled={activeModels.length === 0}
                         >
-                          <SelectTrigger className="h-7 text-xs">
+                          <SelectTrigger className="h-7 text-xs w-full min-w-0 [&>span]:truncate">
                             <SelectValue placeholder={activeModels.length === 0 ? '请先在API管理添加模型' : '选择模型'} />
                           </SelectTrigger>
                           <SelectContent>
@@ -2764,10 +2793,17 @@ export default function TaskTable() {
                       <div className="space-y-1">
                         <label className="text-[10px] text-muted-foreground">比例与分辨率</label>
                         <Select
-                          value={task.ratio}
-                          onValueChange={(v) => updateTask(task.id, { ratio: v })}
+                          value={task.ratio.startsWith('自定义') ? '__custom__' : task.ratio}
+                          onValueChange={(v) => {
+                            if (v === '__custom__') {
+                              const m = task.ratio.match(/(\d+)\s*×\s*(\d+)/);
+                              updateTask(task.id, { ratio: `自定义 · ${m?.[1] || 2048}×${m?.[2] || 2048}` });
+                              return;
+                            }
+                            updateTask(task.id, { ratio: v });
+                          }}
                         >
-                          <SelectTrigger className="h-7 text-xs">
+                          <SelectTrigger className="h-7 text-xs w-full min-w-0 [&>span]:truncate">
                             <SelectValue />
                           </SelectTrigger>
                            <SelectContent className="max-h-[420px]">
@@ -2781,10 +2817,60 @@ export default function TaskTable() {
                                  ))}
                                </div>
                              ))}
+                             {task.model.includes('gpt-image-2.6') && (
+                               <SelectItem value="__custom__" className="text-xs">自定义像素 W×H</SelectItem>
+                             )}
                            </SelectContent>
                         </Select>
+                        {task.model.includes('gpt-image-2.6') && task.ratio.startsWith('自定义') && (
+                          <div className="space-y-1">
+                          <div className="grid grid-cols-2 gap-1.5">
+                            <input
+                              type="text"
+                              inputMode="numeric"
+                              value={(task.ratio.match(/(\d+)\s*×/) || [])[1] || ''}
+                              onChange={(e) => {
+                                const nw = e.target.value.replace(/[^\d]/g, '');
+                                const mh = task.ratio.match(/×\s*(\d+)/);
+                                updateTask(task.id, { ratio: `自定义 · ${nw || '0'}×${mh?.[1] || '0'}` });
+                              }}
+                              placeholder="宽 W"
+                              className="h-7 text-xs px-2 rounded-md border border-input bg-transparent focus:border-ring outline-none"
+                            />
+                            <input
+                              type="text"
+                              inputMode="numeric"
+                              value={(task.ratio.match(/×\s*(\d+)/) || [])[1] || ''}
+                              onChange={(e) => {
+                                const nh = e.target.value.replace(/[^\d]/g, '');
+                                const mw = task.ratio.match(/自定义\s*·\s*(\d+)/);
+                                updateTask(task.id, { ratio: `自定义 · ${mw?.[1] || '0'}×${nh || '0'}` });
+                              }}
+                              placeholder="高 H"
+                              className="h-7 text-xs px-2 rounded-md border border-input bg-transparent focus:border-ring outline-none"
+                            />
+                          </div>
+                          {(() => {
+                            const dm = task.ratio.match(/自定义\s*·\s*(\d+)\s*×\s*(\d+)/);
+                            if (!dm) return null;
+                            const dw = parseInt(dm[1], 10);
+                            const dh = parseInt(dm[2], 10);
+                            const de: string[] = [];
+                            if (!dw || !dh) de.push('宽高需大于 0');
+                            else {
+                              if (dw % 16 !== 0 || dh % 16 !== 0) de.push('宽高需为 16 的倍数');
+                              if (dw > 3840 || dh > 3840) de.push('单边 ≤ 3840');
+                              if (Math.max(dw / dh, dh / dw) > 3) de.push('比例 1:3 ~ 3:1');
+                              if (dw * dh < 655360) de.push('总像素 ≥ 655360');
+                            }
+                            return de.length ? (
+                              <div className="text-[9px] text-destructive leading-tight">不合规：{de.join('；')}</div>
+                            ) : null;
+                          })()}
+                          </div>
+                        )}
                       </div>
-                      {(task.model.includes('gpt-image-2.5') || task.model.includes('gpt_image_2.5')) ? (
+                      {(task.model.includes('gpt-image-2.5') || task.model.includes('gpt_image_2.5') || task.model.includes('gpt-image-2.6') || task.model.includes('gpt_image_2.6')) ? (
                         <div className="grid grid-cols-2 gap-1.5">
                           <div className="space-y-1">
                             <label className="text-[10px] text-muted-foreground">{isVideoModel(task.model) ? '视频质量' : '图片质量'}</label>
@@ -2792,7 +2878,7 @@ export default function TaskTable() {
                               value={task.quality}
                               onValueChange={(v) => updateTask(task.id, { quality: v })}
                             >
-                              <SelectTrigger className="h-7 text-xs">
+                              <SelectTrigger className="h-7 text-xs w-full min-w-0 [&>span]:truncate">
                                 <SelectValue />
                               </SelectTrigger>
                               <SelectContent>
@@ -2808,7 +2894,7 @@ export default function TaskTable() {
                               value={task.background || 'Auto（自动）'}
                               onValueChange={(v) => updateTask(task.id, { background: v })}
                             >
-                              <SelectTrigger className="h-7 text-xs">
+                              <SelectTrigger className="h-7 text-xs w-full min-w-0 [&>span]:truncate">
                                 <SelectValue />
                               </SelectTrigger>
                               <SelectContent>
@@ -2826,7 +2912,7 @@ export default function TaskTable() {
                             value={task.quality}
                             onValueChange={(v) => updateTask(task.id, { quality: v })}
                           >
-                            <SelectTrigger className="h-7 text-xs">
+                            <SelectTrigger className="h-7 text-xs w-full min-w-0 [&>span]:truncate">
                               <SelectValue />
                             </SelectTrigger>
                             <SelectContent>
@@ -2835,6 +2921,180 @@ export default function TaskTable() {
                               ))}
                             </SelectContent>
                           </Select>
+                        </div>
+                      )}
+                      {task.model.includes('gpt-image-2.6') && (
+                        <div className="pt-1.5 mt-1 border-t border-border/40 space-y-1.5">
+                          <label className="text-[10px] font-semibold text-muted-foreground">GPT-IMAGE-2.6 专属参数</label>
+                          <div className="grid grid-cols-2 gap-1.5">
+                            <div className="space-y-1 min-w-0">
+                              <label className="text-[10px] text-muted-foreground truncate block">复杂度 complexity</label>
+                              <Select value={task.complexity || 'auto'} onValueChange={(v) => updateTask(task.id, { complexity: v === 'auto' ? undefined : (v as 'low' | 'medium' | 'high') })}>
+                                <SelectTrigger className="h-7 text-xs w-full min-w-0 [&>span]:truncate"><SelectValue /></SelectTrigger>
+                                <SelectContent>
+                                  <SelectItem value="auto" className="text-xs">默认（按场景自动）</SelectItem>
+                                  <SelectItem value="low" className="text-xs">低 low</SelectItem>
+                                  <SelectItem value="medium" className="text-xs">中 medium</SelectItem>
+                                  <SelectItem value="high" className="text-xs">高 high</SelectItem>
+                                </SelectContent>
+                              </Select>
+                              <p className="text-[9px] text-muted-foreground/80 leading-tight break-words">默认：图生图 medium / 文生图 high；high 可能引入额外改动</p>
+                            </div>
+                            <div className="space-y-1 min-w-0">
+                              <label className="text-[10px] text-muted-foreground truncate block">输出格式 output_format</label>
+                              <Select value={task.outputFormat || 'png'} onValueChange={(v) => updateTask(task.id, { outputFormat: v as 'png' | 'jpeg' | 'webp' | 'gif' | 'svg' })}>
+                                <SelectTrigger className="h-7 text-xs w-full min-w-0 [&>span]:truncate"><SelectValue /></SelectTrigger>
+                                <SelectContent>
+                                  <SelectItem value="png" className="text-xs">PNG（默认，支持透明）</SelectItem>
+                                  <SelectItem value="jpeg" className="text-xs">JPEG（体积小）</SelectItem>
+                                  <SelectItem value="webp" className="text-xs">WebP（支持透明）</SelectItem>
+                                  <SelectItem value="gif" className="text-xs">GIF（动画）</SelectItem>
+                                  <SelectItem value="svg" className="text-xs">SVG（仅文生图 n=1）</SelectItem>
+                                </SelectContent>
+                              </Select>
+                            </div>
+                          </div>
+                          {(task.outputFormat === 'jpeg' || task.outputFormat === 'webp') && (
+                            <div className="space-y-1">
+                              <label className="text-[10px] text-muted-foreground">压缩率 output_compression（0-100，仅 JPEG/WebP）</label>
+                              <input
+                                type="text"
+                                inputMode="numeric"
+                                value={task.outputCompression !== undefined ? String(task.outputCompression) : ''}
+                                onChange={(e) => {
+                                  const val = e.target.value.replace(/[^0-9]/g, '');
+                                  updateTask(task.id, { outputCompression: val === '' ? undefined : parseInt(val) });
+                                }}
+                                onBlur={(e) => {
+                                  const v = parseInt(e.target.value);
+                                  if (isNaN(v)) updateTask(task.id, { outputCompression: 85 });
+                                  else if (v < 0) updateTask(task.id, { outputCompression: 0 });
+                                  else if (v > 100) updateTask(task.id, { outputCompression: 100 });
+                                }}
+                                placeholder="默认 85"
+                                className="h-7 w-full text-xs px-2 rounded-md border border-input bg-transparent focus:border-ring focus:ring-1 focus:ring-ring/20 outline-none"
+                              />
+                            </div>
+                          )}
+                          {task.outputFormat === 'gif' && (
+                            <div className="space-y-1.5">
+                            <div className="grid grid-cols-2 gap-1.5">
+                              <div className="space-y-1">
+                                <label className="text-[10px] text-muted-foreground">帧数 frame_count（2-16）</label>
+                                <input
+                                  type="text"
+                                  inputMode="numeric"
+                                  value={task.frameCount !== undefined ? String(task.frameCount) : ''}
+                                  onChange={(e) => {
+                                    const val = e.target.value.replace(/[^0-9]/g, '');
+                                    updateTask(task.id, { frameCount: val === '' ? undefined : parseInt(val) });
+                                  }}
+                                  onBlur={(e) => {
+                                    const v = parseInt(e.target.value);
+                                    if (isNaN(v)) updateTask(task.id, { frameCount: 9 });
+                                    else if (v < 2) updateTask(task.id, { frameCount: 2 });
+                                    else if (v > 16) updateTask(task.id, { frameCount: 16 });
+                                  }}
+                                  placeholder="默认 9"
+                                  className="h-7 w-full text-xs px-2 rounded-md border border-input bg-transparent focus:border-ring focus:ring-1 focus:ring-ring/20 outline-none"
+                                />
+                              </div>
+                              <div className="space-y-1">
+                                <label className="text-[10px] text-muted-foreground">每帧时长 frame_duration_ms</label>
+                                <input
+                                  type="text"
+                                  inputMode="numeric"
+                                  value={task.frameDurationMs !== undefined ? String(task.frameDurationMs) : ''}
+                                  onChange={(e) => {
+                                    const val = e.target.value.replace(/[^0-9]/g, '');
+                                    updateTask(task.id, { frameDurationMs: val === '' ? undefined : parseInt(val) });
+                                  }}
+                                  onBlur={(e) => {
+                                    const v = parseInt(e.target.value);
+                                    if (isNaN(v)) updateTask(task.id, { frameDurationMs: 200 });
+                                    else if (v < 20) updateTask(task.id, { frameDurationMs: 20 });
+                                  }}
+                                  placeholder="默认 200"
+                                  className="h-7 w-full text-xs px-2 rounded-md border border-input bg-transparent focus:border-ring focus:ring-1 focus:ring-ring/20 outline-none"
+                                />
+                              </div>
+                            </div>
+                            <p className="text-[9px] text-muted-foreground/80 leading-tight">GIF 把所有帧拼成一张 sheet，sheet 有画布上限：2K/4K 配多帧易报 No supported sheet fits。GIF 建议 ≤1K（1024×1024）或帧数 2~4；精确大图用 PNG/JPEG</p>
+                            </div>
+                          )}
+                          {task.outputFormat === 'svg' && (
+                            <div className="space-y-1">
+                              <label className="text-[10px] text-muted-foreground">SVG 撰写模型 svg.model</label>
+                              <input
+                                type="text"
+                                value={task.svgModel || ''}
+                                onChange={(e) => updateTask(task.id, { svgModel: e.target.value })}
+                                placeholder="默认 gpt-6-luna"
+                                className="h-7 w-full text-xs px-2 rounded-md border border-input bg-transparent focus:border-ring focus:ring-1 focus:ring-ring/20 outline-none"
+                              />
+                              <p className="text-[10px] text-muted-foreground/80">仅文生图（无参考图）且 n=1 生效；有参考图会自动回落 PNG。</p>
+                            </div>
+                          )}
+                          <div className="space-y-1">
+                            <p className="text-[9px] text-muted-foreground/80 leading-tight">图生图未上传标注层时按整图重绘（变化会更大），只想改局部请传 markup</p>
+                            <label className="text-[10px] text-muted-foreground">编辑标注层 markup（可选，透明 PNG 圈出要改区域，仅图生图）</label>
+                            <div className="flex gap-1 items-center">
+                              <input
+                                type="file"
+                                accept="image/png"
+                                className="text-[10px] flex-1 min-w-0"
+                                onChange={(e) => {
+                                  const f = e.target.files?.[0];
+                                  if (!f) return;
+                                  const reader = new FileReader();
+                                  reader.onload = () => updateTask(task.id, { markupDataUrl: String(reader.result || '') });
+                                  reader.readAsDataURL(f);
+                                }}
+                              />
+                              {task.markupDataUrl && (
+                                <Button variant="outline" size="sm" className="h-7 text-xs px-2" onClick={() => updateTask(task.id, { markupDataUrl: undefined })}>清除</Button>
+                              )}
+                            </div>
+                          </div>
+                          {/* 普通图生图的局部重绘蒙版（仅 2.6 edits 端点生效；白区=要重绘） */}
+                          <div className="space-y-1">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                className={`h-7 text-xs px-2 ${task.maskEnabled ? 'border-primary text-primary' : ''}`}
+                                disabled={task.referenceImages.length === 0}
+                                onClick={() => {
+                                  const ref = task.referenceImages[0];
+                                  if (!ref) { toast.warning('请先上传参考图'); return; }
+                                  setMaskEditor({ taskId: task.id, url: ref.url, name: ref.name || '参考图' });
+                                }}
+                                title="涂抹要重绘的区域，其余像素保持不变；只走 edits 端点"
+                              >
+                                🎯 局部重绘蒙版{task.maskEnabled ? '（已设置）' : ''}
+                              </Button>
+                              {task.maskEnabled && (
+                                <Button variant="outline" size="sm" className="h-7 text-xs px-2" onClick={() => updateTask(task.id, { maskEnabled: false, maskDataUrl: undefined })}>清除</Button>
+                              )}
+                              {task.referenceImages.length === 0 && (
+                                <span className="text-[9px] text-muted-foreground/80">需先上传参考图</span>
+                              )}
+                            </div>
+                            <p className="text-[9px] text-muted-foreground/80 leading-tight">蒙版白区=要重绘、其余像素保持不变；只走 edits 端点，与 markup 建议二选一</p>
+                          </div>
+                          {task.lastUsage && (
+                            <div className="text-[10px] text-muted-foreground leading-tight border-t border-border/40 pt-1">
+                              用量：输入 {task.lastUsage.inputTokens} / 输出 {task.lastUsage.outputTokens} tokens
+                              {task.lastUsage.imageTokens ? `（其中参考图 ${task.lastUsage.imageTokens}）` : ''}
+                              {typeof task.lastUsage.costUsd === 'number' ? ` · 约 $${task.lastUsage.costUsd.toFixed(3)}` : ''}
+                            </div>
+                          )}
+                          {task.revisedPrompt && (
+                            <details className="text-[10px] text-muted-foreground">
+                              <summary className="cursor-pointer">上游改写后的提示词 revised_prompt</summary>
+                              <p className="mt-1 whitespace-pre-wrap break-words leading-tight">{task.revisedPrompt}</p>
+                            </details>
+                          )}
                         </div>
                       )}
                       {isVideoModel(task.model) ? (
@@ -2900,7 +3160,7 @@ export default function TaskTable() {
                               <div className="space-y-1">
                                 <label className="text-[10px] text-muted-foreground">人物朝向</label>
                                 <Select value={task.videoOrientation || 'image'} onValueChange={(v) => updateTask(task.id, { videoOrientation: v === 'image' ? undefined : (v as 'front' | 'back' | 'left' | 'right') })}>
-                                  <SelectTrigger className="h-7 text-xs"><SelectValue /></SelectTrigger>
+                                  <SelectTrigger className="h-7 text-xs w-full min-w-0 [&>span]:truncate"><SelectValue /></SelectTrigger>
                                   <SelectContent>
                                     <SelectItem value="image" className="text-xs">跟随形象图</SelectItem>
                                     <SelectItem value="front" className="text-xs">正面</SelectItem>
@@ -2913,7 +3173,7 @@ export default function TaskTable() {
                               <div className="space-y-1">
                                 <label className="text-[10px] text-muted-foreground">控制模式</label>
                                 <Select value={task.videoMode || 'standard'} onValueChange={(v) => updateTask(task.id, { videoMode: v === 'standard' ? undefined : v })}>
-                                  <SelectTrigger className="h-7 text-xs"><SelectValue /></SelectTrigger>
+                                  <SelectTrigger className="h-7 text-xs w-full min-w-0 [&>span]:truncate"><SelectValue /></SelectTrigger>
                                   <SelectContent>
                                     <SelectItem value="standard" className="text-xs">标准 Standard</SelectItem>
                                     <SelectItem value="pro" className="text-xs">专业 Pro</SelectItem>
@@ -3105,8 +3365,20 @@ export default function TaskTable() {
                                 loading="lazy"
                                 decoding="async"
                                 className="w-full h-full object-cover hover:scale-105 transition-transform duration-300 bg-card pointer-events-none"
-                                onLoad={() => {
+                                onLoad={(e) => {
                                   setImgLoaded((prev) => ({ ...prev, [img.id]: true }));
+                                  const aw = e.currentTarget.naturalWidth;
+                                  const ah = e.currentTarget.naturalHeight;
+                                  setImgSizes((prev) => ({ ...prev, [img.id]: { w: aw, h: ah } }));
+                                  // 请求尺寸 vs 上游实际尺寸核对（GIF 最易被上游按帧排布改动，先留痕便于定位）
+                                  const expected = task.ratio.match(/(\d+)\s*×\s*(\d+)/);
+                                  if (expected && aw && ah) {
+                                    const ew = Number(expected[1]);
+                                    const eh = Number(expected[2]);
+                                    if (aw !== ew || ah !== eh) {
+                                      logger.warn(`[结果尺寸不符] 任务#${task.index} 请求 ${ew}×${eh}（${task.ratio}），实际 ${aw}×${ah}，格式 ${task.outputFormat || 'png'}`);
+                                    }
+                                  }
                                 }}
                                 onError={() => {
                                   setImgLoadErrors((prev) => ({ ...prev, [img.id]: true }));
@@ -3117,6 +3389,12 @@ export default function TaskTable() {
                                 <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
                                   <div className="size-6 border-2 border-primary/30 border-t-primary rounded-full animate-spin" />
                                 </div>
+                              )}
+                              {/* 真实像素尺寸：用于核对上游返回是否与请求比例一致（GIF 尤其容易被上游重新排布） */}
+                              {imgSizes[img.id] && (
+                                <span className="absolute bottom-1 right-1 z-20 px-1 py-0.5 rounded bg-black/60 text-white text-[9px] font-mono tabular-nums pointer-events-none">
+                                  {imgSizes[img.id].w}×{imgSizes[img.id].h}
+                                </span>
                               )}
                               {/* 加载失败 */}
                               {imgLoadErrors[img.id] && (
@@ -3184,6 +3462,18 @@ export default function TaskTable() {
                                   >
                                     <Download className="size-3" />
                                     <span className="hidden md:inline">PNG</span>
+                                  </button>
+                                  <button
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleDownloadOriginal(img.url, task.index, imgIdx);
+                                    }}
+                                    className="flex-1 h-6 text-[10px] flex items-center justify-center gap-0.5 rounded-md border bg-white/90 border-white/50 text-foreground hover:bg-white transition-colors"
+                                    title="按生成时的原始格式下载（WebP/GIF/SVG 不重编码、动画保留）"
+                                  >
+                                    <Download className="size-3" />
+                                    <span className="hidden md:inline">原图</span>
+                                    <span className="md:hidden">原</span>
                                   </button>
                                   {task.referenceImages.length > 0 && (
                                     <button
@@ -3331,6 +3621,15 @@ export default function TaskTable() {
               )
             : undefined
         }
+        onDownloadOriginal={
+          previewImage?.isResult
+            ? () => handleDownloadOriginal(
+                previewImage.url,
+                previewImage.taskIndex || 0,
+                previewImage.resultIndex || 0,
+              )
+            : undefined
+        }
         downloadedJpg={previewImage?.downloadedJpg}
         downloadedPng={previewImage?.downloadedPng}
         showUseAsReference={previewImage?.isResult}
@@ -3446,7 +3745,7 @@ export default function TaskTable() {
                          <button
                            onClick={() => item.type === 'video'
                              ? handleDownloadVideo(item.taskIndex, item.url, item.resultIndex)
-                             : handleDownloadResult(item.taskId, item.resultId, item.url, 'jpg', item.taskIndex, item.resultIndex)}
+                             : handleDownloadOriginal(item.url, item.taskIndex, item.resultIndex)}
                            className="flex-1 h-6 text-[10px] rounded bg-white/90 text-foreground hover:bg-white flex items-center justify-center gap-0.5">
                            <Download className="size-3" />下载
                          </button>

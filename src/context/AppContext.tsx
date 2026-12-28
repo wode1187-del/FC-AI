@@ -36,11 +36,21 @@ import {
   fileToBase64,
   getMaskFile,
   maskDataUrlToFile,
+  maskDataUrlToOpenAIFile,
   getImageNaturalSize,
   resizeMaskFile,
   imageUrlToBlob,
   composeTwoImagesToSingle,
 } from '@/lib/api/imageUtils';
+import {
+  getRemoteConfigBaseUrl,
+  isRemoteConfigEnabled,
+  pullRemoteConfig,
+  pushRemoteConfig,
+  remoteHasMeaningfulData,
+} from '@/lib/remoteConfig';
+import type { RemoteConfigPayload, RemoteSyncState } from '@/lib/remoteConfig';
+import { getCloudRecolorConfigs, saveCloudRecolorConfigs } from '@/lib/cloudRecolor';
 
 // Storage keys
 
@@ -53,6 +63,29 @@ function safeParse<T>(raw: string | null, fallback: T): T {
     logger.warn('storage parse failed, fallback to default:', String(e));
     return fallback;
   }
+}
+
+/**
+ * 仅修正 gpt-image 2.5 / 2.6 缓存模型的档位参数。
+ * 目的：模型库/生效模型曾把 2.5-flare、2.6-sunburst 等变体误存成 gpt-image-2 的 3 档质量，
+ * 导致选中后加载不出对应参数；这里按 id 重新解析并回填。
+ * 其他模型一律原样返回，不做任何改动。
+ */
+function healGptImageHighTierParams(m: IModel): IModel {
+  if (!m || !m.id) return m;
+  const key = matchModelPresetKey(m.id);
+  const isHighTier = key === 'gpt-image-2.6-flare' || key === 'gpt-image-2.6-sunburst'
+    || key === 'gpt-image-2.5-flare' || key === 'gpt-image-2.5-sunburst';
+  if (!isHighTier) return m;
+  const res = MODEL_RESOLUTIONS[key!];
+  const qua = MODEL_QUALITIES[key!];
+  if ((!res || res.length === 0) && (!qua || qua.length === 0)) return m;
+  if (m.resolutions?.length === res?.length && m.qualities?.length === qua?.length) return m;
+  return {
+    ...m,
+    resolutions: res && res.length > 0 ? res : m.resolutions,
+    qualities: qua && qua.length > 0 ? qua : m.qualities,
+  };
 }
 
 /**
@@ -112,8 +145,27 @@ function mergeApiConfigs(saved: IApiConfig[] | undefined | null, defaults: IApiC
     };
   });
 }
-const KEY_PROJECTS = 'fc_ai_projects';
-const KEY_TASKS = 'fc_ai_tasks';
+/**
+ * 从 NAS 拉回 apiConfigs：
+ * - 远端条目字段全量保留（含图生图策略缓存、imageEditMode 等）
+ * - 远端缺的默认 id 用默认值补齐
+ * - 远端有、默认没有的条目（用户新增的）追加到末尾
+ */
+function mergeRemoteApiConfigs(remote: IApiConfig[] | undefined | null, defaults: IApiConfig[]): IApiConfig[] {
+  if (!remote || !Array.isArray(remote) || remote.length === 0) return defaults;
+  const remoteMap = new Map<string, IApiConfig>();
+  remote.forEach((c) => { if (c && c.id) remoteMap.set(c.id, c); });
+  const merged = defaults.map((def) => {
+    const r = remoteMap.get(def.id);
+    return r ? { ...def, ...r } : def;
+  });
+  remote.forEach((c) => {
+    if (c && c.id && !defaults.some((d) => d.id === c.id)) merged.push(c);
+  });
+  return merged;
+}
+
+const KEY_PROJECTS = 'fc_ai_projects';const KEY_TASKS = 'fc_ai_tasks';
 const KEY_ACTIVE_MODELS = 'fc_ai_active_models';
 const KEY_API_CONFIGS = 'fc_ai_api_configs';
 const KEY_PRESETS = 'fc_ai_presets';
@@ -196,6 +248,17 @@ interface AppContextType {
   generateVideoTask: (taskId: string) => Promise<void>;
   // 一键应用功能模板（预置提示词 + 推荐模型 + 参数）
   applyFeature: (featureId: string) => IFeatureTemplate | null;
+
+  // NAS 配置同步（把 API 配置存到 NAS，换电脑自动拉回）
+  remoteSync: {
+    enabled: boolean;
+    state: RemoteSyncState;
+    url: string;
+    lastSyncAt: number | null;
+    error: string;
+    pushNow: () => Promise<boolean>;
+    pullNow: () => Promise<void>;
+  };
 }
 
 const AppContext = createContext<AppContextType | null>(null);
@@ -276,7 +339,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   });
 
   // 从 API 加载的自定义模型（验证后存入，按 apiId 区分来源）
-  const [customLoadedModels, setCustomLoadedModels] = useState<IModel[]>(() => safeParse(scopedStorage.getItem('fc_ai_custom_loaded_models'), []));
+  const [customLoadedModels, setCustomLoadedModels] = useState<IModel[]>(() => safeParse<IModel[]>(scopedStorage.getItem('fc_ai_custom_loaded_models'), []).map(healGptImageHighTierParams));
 
   // 所有模型：内置 + 从 API 加载的
   const allModels = useMemo<IModel[]>(() => [...MOCK_MODELS, ...customLoadedModels], [customLoadedModels]);
@@ -287,7 +350,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     // 内置模型(MOCK_MODELS/VIDEO_MODELS)不再默认勾选，需要使用时在模型下拉中手动勾选。
     const map = new Map<string, IModel>();
     if (cached && Array.isArray(cached)) {
-      cached.forEach(m => { if (m && m.id && m.isCustom && !map.has(m.id)) map.set(m.id, m); });
+      cached.forEach(m => { if (m && m.id && m.isCustom && !map.has(m.id)) map.set(m.id, healGptImageHighTierParams(m)); });
     }
     return [...map.values()];
   });
@@ -331,6 +394,153 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, [apiConfigs]);
   useEffect(() => { safeSetItem(KEY_PRESETS, presets); }, [presets]);
   useEffect(() => { safeSetItem(KEY_TEXT_OPTIMIZE_CONFIG, textOptimizeConfig); }, [textOptimizeConfig]);
+
+  // ---- NAS 配置同步：把 API 配置存一份到 NAS，换电脑 / 清缓存后自动拉回 ----
+  const remoteEnabled = isRemoteConfigEnabled();
+  const remoteBaseUrl = getRemoteConfigBaseUrl();
+  const [remoteSyncState, setRemoteSyncState] = useState<RemoteSyncState>(remoteEnabled ? 'idle' : 'disabled');
+  const [remoteSyncError, setRemoteSyncError] = useState('');
+  const [remoteLastSyncAt, setRemoteLastSyncAt] = useState<number | null>(null);
+  const remoteApplyingRef = useRef(false);
+  /** 首次拉取成功前不允许自动推送，防止「新电脑空配置覆盖掉 NAS 上的好配置」 */
+  const remoteReadyRef = useRef(false);
+  const remoteTimerRef = useRef<number | null>(null);
+  const remoteSnapshotRef = useRef<RemoteConfigPayload | null>(null);
+
+  const buildRemoteSnapshot = useCallback((): RemoteConfigPayload => ({
+    version: 1,
+    updatedAt: new Date().toISOString(),
+    apiConfigs,
+    customLoadedModels,
+    activeModels,
+    textOptimizeConfig,
+    cloudRecolorConfigs: getCloudRecolorConfigs(),
+  }), [apiConfigs, customLoadedModels, activeModels, textOptimizeConfig]);
+
+  // 把 NAS 上的快照落进本地 state（并短暂抑制回写，避免刚拉回就推回去）
+  const applyRemotePayload = useCallback((cfg: RemoteConfigPayload) => {
+    remoteApplyingRef.current = true;
+    if (cfg.apiConfigs && cfg.apiConfigs.length > 0) {
+      setApiConfigsState(mergeRemoteApiConfigs(cfg.apiConfigs, MOCK_API_CONFIGS));
+    }
+    if (cfg.customLoadedModels && cfg.customLoadedModels.length > 0) {
+      setCustomLoadedModels(cfg.customLoadedModels.map(healGptImageHighTierParams));
+    }
+    if (cfg.activeModels && cfg.activeModels.length > 0) {
+      setActiveModelsState(cfg.activeModels);
+    }
+    if (cfg.textOptimizeConfig) {
+      setTextOptimizeConfig((prev) => ({ ...prev, ...cfg.textOptimizeConfig! }));
+    }
+    if (cfg.cloudRecolorConfigs && cfg.cloudRecolorConfigs.length > 0) {
+      saveCloudRecolorConfigs(cfg.cloudRecolorConfigs);
+    }
+    setRemoteLastSyncAt(Date.now());
+    setRemoteSyncError('');
+    setRemoteSyncState('ok');
+    window.setTimeout(() => { remoteApplyingRef.current = false; }, 800);
+  }, []);
+
+  // 启动时拉一次
+  useEffect(() => {
+    if (!remoteEnabled) return;
+    let cancelled = false;
+    setRemoteSyncState('pulling');
+    pullRemoteConfig()
+      .then((cfg) => {
+        if (cancelled) return;
+        remoteReadyRef.current = true;
+        if (!cfg || !remoteHasMeaningfulData(cfg)) {
+          setRemoteSyncState('ok');
+          return;
+        }
+        logger.info('remote config loaded from NAS, updatedAt=' + (cfg.updatedAt || 'unknown'));
+        applyRemotePayload(cfg);
+      })
+      .catch((e) => {
+        if (cancelled) return;
+        setRemoteSyncState('error');
+        setRemoteSyncError(e instanceof Error ? e.message : String(e));
+      });
+    return () => { cancelled = true; };
+  }, [remoteEnabled, applyRemotePayload]);
+
+  // 配置变化后 1.5s 自动推送（去抖，避免每敲一个字都发请求）
+  useEffect(() => {
+    if (!remoteEnabled) return;
+    remoteSnapshotRef.current = buildRemoteSnapshot();
+    if (!remoteReadyRef.current) return;
+    if (remoteApplyingRef.current) return;
+    if (remoteTimerRef.current) window.clearTimeout(remoteTimerRef.current);
+    remoteTimerRef.current = window.setTimeout(() => {
+      const payload = remoteSnapshotRef.current;
+      if (!payload) return;
+      setRemoteSyncState('syncing');
+      pushRemoteConfig(payload)
+        .then(() => {
+          setRemoteSyncState('ok');
+          setRemoteSyncError('');
+          setRemoteLastSyncAt(Date.now());
+        })
+        .catch((e) => {
+          setRemoteSyncState('error');
+          setRemoteSyncError(e instanceof Error ? e.message : String(e));
+        });
+    }, 1500);
+    return () => { if (remoteTimerRef.current) window.clearTimeout(remoteTimerRef.current); };
+  }, [remoteEnabled, buildRemoteSnapshot]);
+
+  const remotePushNow = useCallback(async (): Promise<boolean> => {
+    if (!remoteEnabled) return false;
+    try {
+      setRemoteSyncState('syncing');
+      await pushRemoteConfig(buildRemoteSnapshot());
+      remoteReadyRef.current = true;
+      setRemoteSyncState('ok');
+      setRemoteSyncError('');
+      setRemoteLastSyncAt(Date.now());
+      toast.success('API 配置已保存到 NAS');
+      return true;
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      setRemoteSyncState('error');
+      setRemoteSyncError(msg);
+      toast.error(`保存到 NAS 失败：${msg}`);
+      return false;
+    }
+  }, [remoteEnabled, buildRemoteSnapshot]);
+
+  const remotePullNow = useCallback(async () => {
+    if (!remoteEnabled) return;
+    try {
+      setRemoteSyncState('pulling');
+      const cfg = await pullRemoteConfig();
+      remoteReadyRef.current = true;
+      if (!cfg || !remoteHasMeaningfulData(cfg)) {
+        setRemoteSyncState('ok');
+        setRemoteSyncError('');
+        toast.info('NAS 上还没有保存过配置');
+        return;
+      }
+      applyRemotePayload(cfg);
+      toast.success('已从 NAS 载入配置');
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      setRemoteSyncState('error');
+      setRemoteSyncError(msg);
+      toast.error(`从 NAS 载入失败：${msg}`);
+    }
+  }, [remoteEnabled, applyRemotePayload]);
+
+  const remoteSync = useMemo(() => ({
+    enabled: remoteEnabled,
+    state: remoteSyncState,
+    url: remoteBaseUrl,
+    lastSyncAt: remoteLastSyncAt,
+    error: remoteSyncError,
+    pushNow: remotePushNow,
+    pullNow: remotePullNow,
+  }), [remoteEnabled, remoteBaseUrl, remoteSyncState, remoteLastSyncAt, remoteSyncError, remotePushNow, remotePullNow]);
 
   // ---- Computed ----
   const currentProject = useMemo(
@@ -701,8 +911,28 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
     const generateStartTime = Date.now();
 
+    // ===== 2.6 专属：usage 采集（仅 2.6 采集/展示，其他模型完全不进入这段逻辑）=====
+    const _isGpt26Task = modelLower.includes('gpt-image-2.6') || modelLower.includes('gpt_image_2.6');
+    let usageAcc: { input: number; output: number; text: number; image: number } | null = null;
+    let revisedPromptForTask: string | undefined;
+    const addUsage = (u: any) => {
+      if (!_isGpt26Task || !u || typeof u !== 'object') return;
+      const input = Number(u.input_tokens ?? u.inputTokens) || 0;
+      const output = Number(u.output_tokens ?? u.outputTokens) || 0;
+      const text = Number(u.input_tokens_details?.text_tokens) || 0;
+      const image = Number(u.input_tokens_details?.image_tokens) || 0;
+      if (!input && !output) return;
+      if (!usageAcc) usageAcc = { input: 0, output: 0, text: 0, image: 0 };
+      usageAcc.input += input;
+      usageAcc.output += output;
+      usageAcc.text += text;
+      usageAcc.image += image;
+    };
+
     // 超时保护：图生图/4K大图可能需要较长时间，放宽到5分钟
-    const GENERATE_TIMEOUT_MS = 300000; // 5分钟
+    // gpt-image-2.6 高质量/4K 出图可能耗时数分钟，官方建议客户端超时 600s；其他模型维持 5 分钟。
+    const _modelLowerForTimeout = (task.model || '').toLowerCase();
+    const GENERATE_TIMEOUT_MS = _modelLowerForTimeout.includes('gpt-image-2.6') ? 600000 : 300000;
         const fetchWithTimeout = (url: string, init: RequestInit = {}): Promise<Response> => {
       const controller = new AbortController();
       const timeoutId = window.setTimeout(() => controller.abort(), GENERATE_TIMEOUT_MS);
@@ -734,6 +964,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     // 这些变量定义在 try 外，catch 中可以引用
     let lastError: string | null = null;
     let lastFullError: string | null = null;
+    // 失败原因归类：'' 未判定 / 'channel' 上游渠道不可用(503/502/500/无渠道) / 'endpoint' 端点不存在(404/405) / 'param' 参数被拒(400) / 'network' 连接中断(Failed to fetch/空响应/超时)
+    let lastFailureReason: '' | 'channel' | 'endpoint' | 'param' | 'network' = '';
     let apiConfig: IApiConfig | null = null;
 
     // ===== 移除背景：本地 RMBG 抠图（不上 API、不扣费、不重绘、不偏色） =====
@@ -828,6 +1060,22 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
       const presetKey = matchModelPresetKey(task.model);
       const isGoogleModel = presetKey?.startsWith('nano-banana') || presetKey?.startsWith('gemini');
+      // gpt-image-2.6 专属：自定义尺寸四规则前置校验（不通过就直接拦在本地，避免上游 400 且请求已计费）
+      if ((presetKey === 'gpt-image-2.6-flare' || presetKey === 'gpt-image-2.6-sunburst') && !isAutoSize) {
+        const sizeMatch = sizeStr.match(/^(\d+)x(\d+)$/);
+        if (sizeMatch) {
+          const sw = Number(sizeMatch[1]);
+          const sh = Number(sizeMatch[2]);
+          const problems: string[] = [];
+          if (sw % 16 !== 0 || sh % 16 !== 0) problems.push('宽高必须都是 16 的倍数');
+          if (sw > 3840 || sh > 3840) problems.push('单边不得超过 3840');
+          if (Math.max(sw / sh, sh / sw) > 3) problems.push('宽高比必须在 1:3 ~ 3:1 之间');
+          if (sw * sh < 655360) problems.push('总像素必须 ≥ 655360');
+          if (problems.length > 0) {
+            throw new Error(`尺寸 ${sw}x${sh} 不符合官方四规则：${problems.join('；')}。请修改尺寸后再生成（直接发送会被上游 400 拒绝，且请求已计费）。`);
+          }
+        }
+      }
       // Inpaint 局部重绘模型（FLUX Kontext / MJ inpaint / 豆包 SeedEdit）：官方 edits 只认 image+mask+prompt，
       // 不传 n / size / response_format / negative_prompt / strength，避免服务器拒绝或断连
       const isInpaintModel = presetKey === 'flux-kontext' || presetKey === 'mj-inpaint' || presetKey === 'doubao-seededit-3.0-i2i';
@@ -839,7 +1087,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       };
       // inpaint 模型不传 n（官方固定单张）；其他模型按需传 n
       if (!isInpaintModel) {
-        body.n = append ? appendCount : (task.imageCount || 1);
+        const rawN = append ? appendCount : (task.imageCount || 1);
+        // gpt-image 官方 n 上限 10：超出会被上游 400。这里单次 clamp 到 10，
+        // 剩余张数由下方"数量不足补齐"循环（每次 n=1）补足，最终张数仍等于用户请求数。
+        // gpt-image-2.6 官方 n 上限 10：超出会被上游 400。仅对 2.6 生效（2 / 2.5 行为保持原样），
+        // 剩余张数由下方"数量不足补齐"循环（每次 n=1）补足，最终张数仍等于用户请求数。
+        const isGpt26PresetForN = presetKey === 'gpt-image-2.6-flare' || presetKey === 'gpt-image-2.6-sunburst';
+        if (isGpt26PresetForN && rawN > 10) {
+          body.n = 10;
+          logger.info(`${debugPrefix} ⚠️ gpt-image-2.6 单次 n 上限 10：请求 ${rawN} → 单次发 10，剩余靠补齐循环完成`);
+        } else {
+          body.n = rawN;
+        }
       }
 
       // 自适应尺寸不传 size；Google Gemini/Nano Banana 官方用 image_size+aspect_ratio，不用 size
@@ -886,8 +1145,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         } else {
           body.quality = 'medium';
         }
-      } else if (presetKey === 'gpt-image-2.5-flare' || presetKey === 'gpt-image-2.5-sunburst') {
-        // GPT Image 2.5: quality = auto / low / medium / high / xhigh / max
+      } else if (presetKey === 'gpt-image-2.5-flare' || presetKey === 'gpt-image-2.5-sunburst' || presetKey === 'gpt-image-2.6-flare' || presetKey === 'gpt-image-2.6-sunburst') {
+        // GPT Image 2.5 / 2.6: quality = auto / low / medium / high / xhigh / max
         if (qualityLower.includes('max') || qualityLower.includes('最高')) {
           body.quality = 'max';
         } else if (qualityLower.includes('xhigh') || qualityLower.includes('超高') || qualityLower.includes('x-high')) {
@@ -924,6 +1183,47 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         body.quality = 'medium';
       }
 
+      // ===== gpt-image-2.6 专属参数（严格隔离：仅 2.6 生效，不影响 2 / 2.5 / 其他模型族） =====
+      const isGpt26Model = presetKey === 'gpt-image-2.6-flare' || presetKey === 'gpt-image-2.6-sunburst';
+      if (isGpt26Model) {
+        // complexity：low / medium / high（官方默认 high；官方同时说明 high 可能引入额外改动）
+        // 图生图（有参考图）默认 medium 以保结构/身份，文生图沿用 high；用户手动设值优先
+        const hasRefFor26 = !!(task.referenceImages && task.referenceImages.length > 0);
+        const cxDefault = hasRefFor26 ? 'medium' : 'high';
+        const cx = String(task.complexity || cxDefault).toLowerCase();
+        body.complexity = (cx === 'low' || cx === 'medium') ? cx : 'high';
+
+        // output_format：png / jpeg / webp / gif / svg，默认 png
+        const ofRaw = String(task.outputFormat || 'png').toLowerCase();
+        const ofAllowed = ['png', 'jpeg', 'webp', 'gif', 'svg'];
+        let fmt = ofAllowed.includes(ofRaw) ? ofRaw : 'png';
+        // 官方：透明背景不支持 JPEG / GIF，自动回落 png，避免 400
+        if (body.background === 'transparent' && (fmt === 'jpeg' || fmt === 'gif')) {
+          logger.warn(`${debugPrefix} ⚠️ 透明背景不支持 ${fmt}，已自动回落 png`);
+          fmt = 'png';
+        }
+        body.output_format = fmt;
+
+        // output_compression：仅 jpeg / webp，0-100
+        if (fmt === 'jpeg' || fmt === 'webp') {
+          const cRaw = Number(task.outputCompression);
+          body.output_compression = Number.isFinite(cRaw) ? Math.max(0, Math.min(100, Math.round(cRaw))) : 85;
+        }
+
+        // GIF：frame_count 2-16（默认9）、frame_duration_ms（默认200）
+        if (fmt === 'gif') {
+          const fcRaw = Number(task.frameCount);
+          body.frame_count = Number.isFinite(fcRaw) ? Math.max(2, Math.min(16, Math.round(fcRaw))) : 9;
+          const fdRaw = Number(task.frameDurationMs);
+          body.frame_duration_ms = Number.isFinite(fdRaw) ? Math.max(20, Math.round(fdRaw)) : 200;
+        }
+
+        // SVG：仅文生图、n 必须 1、需 svg.model（图生图时在下方 hasReference 判定后回落 png）
+        if (fmt === 'svg') {
+          body.svg = { model: String(task.svgModel || 'gpt-6-luna') };
+        }
+      }
+
 
       // 负向提示词（gpt-image 系列官方不支持 negative_prompt，跳过）
       if (task.negativePrompt?.trim() && !presetKey?.startsWith('gpt-image') && !isInpaintModel) {
@@ -933,7 +1233,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       // response_format：gpt-image 系列不支持此参数且总是返回 base64，故跳过；
       // inpaint 模型官方 edits 不接受 response_format，跳过；
       // 其他 API 设为 url（大多数 API 默认就是 url，显式指定增强兼容性）
-      if (presetKey !== 'gpt-image-2' && presetKey !== 'gpt-image-2.5-flare' && presetKey !== 'gpt-image-2.5-sunburst' && !isInpaintModel) {
+      if (presetKey !== 'gpt-image-2' && presetKey !== 'gpt-image-2.5-flare' && presetKey !== 'gpt-image-2.5-sunburst' && presetKey !== 'gpt-image-2.6-flare' && presetKey !== 'gpt-image-2.6-sunburst' && !isInpaintModel) {
         body.response_format = 'url';
       }
 
@@ -941,6 +1241,24 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
       // ===== 判断是否为图生图模式（有参考图时走图生图） =====
       const hasReference = task.referenceImages && task.referenceImages.length > 0;
+      // SVG 仅支持文生图且 n=1：有参考图或 n>1 时回落 png，避免上游 400（仅 2.6）
+      if (isGpt26Model && body.output_format === 'svg') {        if (hasReference) {
+          logger.warn(`${debugPrefix} ⚠️ SVG 仅支持文生图，当前含参考图，已回落 png`);
+          body.output_format = 'png';
+          delete body.svg;
+        } else if (Number(body.n) > 1) {
+          logger.warn(`${debugPrefix} ⚠️ SVG 仅支持 n=1，已强制 n=1`);
+          body.n = 1;
+        }
+      }
+      // markup 仅编辑端点（图生图）支持，文生图会静默失效：这里明确提示，避免用户以为标注生效
+      if (isGpt26Model && !hasReference && task.markupDataUrl) {
+        logger.warn(`${debugPrefix} ⚠️ markup 仅支持编辑端点（图生图），当前无参考图（文生图），已忽略标注层`);
+      }
+      // 2.6 同时设了 mask 与 markup 时以 mask 为准（逐像素掩码更精确，避免两者互相冲突）
+      if (isGpt26Model && task.maskEnabled && task.maskDataUrl && task.markupDataUrl) {
+        logger.warn(`${debugPrefix} ⚠️ 已设局部重绘蒙版，标注层 markup 本次不发送`);
+      }
       let imageEditFiles: File[] = [];
       let imageEditBase64List: string[] = [];
       let isImageEditMode = false;
@@ -1149,6 +1467,23 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       if (isImageEditMode && imageEditFiles.length > 0) {
         // eslint-disable-next-line no-console
         logger.info(`${debugPrefix} 参考图文件列表:`, JSON.stringify(imageEditFiles.map((f, i) => `[${i + 1}] ${f.name} (${(f.size / 1024).toFixed(1)}KB, ${f.type})`)));
+        // gpt-image-2.6 专属：官方限制单张 ≤15MB、合计 ≤50MB、仅 JPEG/PNG/WebP，超限会 400 且已计费
+        if (presetKey === 'gpt-image-2.6-flare' || presetKey === 'gpt-image-2.6-sunburst') {
+          const allowedMimes = ['image/jpeg', 'image/png', 'image/webp'];
+          let totalBytes = 0;
+          for (const f of imageEditFiles) totalBytes += f.size;
+          const badMime = imageEditFiles.find(f => !allowedMimes.includes(f.type));
+          if (badMime) {
+            throw new Error(`参考图 ${badMime.name} 格式为 ${badMime.type || '未知'}，gpt-image-2.6 仅支持 JPEG/PNG/WebP。请另存为标准 PNG/JPEG 后重试。`);
+          }
+          const tooBig = imageEditFiles.find(f => f.size > 15 * 1024 * 1024);
+          if (tooBig) {
+            throw new Error(`参考图 ${tooBig.name} 为 ${(tooBig.size / 1024 / 1024).toFixed(1)}MB，超过官方单张 15MB 限制。`);
+          }
+          if (totalBytes > 50 * 1024 * 1024) {
+            throw new Error(`参考图合计 ${(totalBytes / 1024 / 1024).toFixed(1)}MB，超过官方单次 50MB 限制，请减少张数。`);
+          }
+        }
       }
 
       // ===== 调试日志 Step 3: 请求体 =====
@@ -1305,7 +1640,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       // 按图生图 / 文生图分别缓存，避免互相混淆
       // 改色+用户蒙版：mask 仅在 edits 端点支持（generations 不支持 mask 且大 base64 易触发服务端断连），
       // 必须强制走 edits，禁用一切端点/策略缓存，否则蒙版失效并可能重复扣费
-      const forceEditsForMask = task.featureId === 'design-recolor' && task.maskEnabled && !!task.maskDataUrl;
+      const forceEditsForMask = (task.featureId === 'design-recolor' || _isGpt26Task) && task.maskEnabled && !!task.maskDataUrl;
       const cacheEndpointKey = isImageEditMode ? 'cachedImageEndpoint' : 'cachedTextEndpoint';
       const cacheFailuresKey = isImageEditMode ? 'cachedImageEndpointFailures' : 'cachedTextEndpointFailures';
       const cachedEndpointUrl = isImageEditMode ? apiConfig.cachedImageEndpoint : apiConfig.cachedTextEndpoint;
@@ -1337,9 +1672,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       let successMode = '';
       let successExtraParams: Record<string, string> = {};
 
+      // output_format → 真实 mime（仅 2.6 会用到非 png 值，其他模型恒为 png，行为不变）
+      const b64MimeForOutputFormat = (fmt: unknown): string => {
+        const f = String(fmt || 'png').toLowerCase();
+        if (f === 'gif') return 'image/gif';
+        if (f === 'jpeg') return 'image/jpeg';
+        if (f === 'webp') return 'image/webp';
+        if (f === 'svg') return 'image/svg+xml';
+        return 'image/png';
+      };
+
       // ===== 统一图片结果解析函数 =====
       // 支持 OpenAI / images/edits / chat/completions 等多种响应格式
-      const parseImagesFromResponse = (resp: unknown): string[] => {
+      // b64Mime：上游返回 base64 时按请求的 output_format 标注真实 mime，
+      // 否则 GIF/WebP/JPEG 会被统一写成 image/png，浏览器与下载器拿不到真实格式（GIF 也就不动）
+      const parseImagesFromResponse = (resp: unknown, b64Mime: string = 'image/png'): string[] => {
         const result: string[] = [];
         if (!resp || typeof resp !== 'object') return result;
         const obj = resp as Record<string, any>;
@@ -1348,7 +1695,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         if (Array.isArray(obj.data)) {
           for (const item of obj.data) {
             if (item?.url) result.push(item.url);
-            else if (item?.b64_json) result.push(`data:image/png;base64,${item.b64_json}`);
+            else if (item?.b64_json) result.push(`data:${b64Mime};base64,${item.b64_json}`);
             else if (typeof item === 'string') result.push(item);
           }
         }
@@ -1358,7 +1705,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           for (const img of obj.images) {
             if (typeof img === 'string') result.push(img);
             else if (img?.url) result.push(img.url);
-            else if (img?.b64_json) result.push(`data:image/png;base64,${img.b64_json}`);
+            else if (img?.b64_json) result.push(`data:${b64Mime};base64,${img.b64_json}`);
           }
         }
 
@@ -1375,7 +1722,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
                 for (const img of arr) {
                   if (typeof img === 'string') result.push(img);
                   else if (img?.url) result.push(img.url);
-                  else if (img?.b64_json) result.push(`data:image/png;base64,${img.b64_json}`);
+                  else if (img?.b64_json) result.push(`data:${b64Mime};base64,${img.b64_json}`);
                 }
                 if (result.length > 0) break;
               }
@@ -1392,7 +1739,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
               for (const part of content) {
                 if (part?.image_url?.url) result.push(part.image_url.url);
                 else if (part?.image_file?.url) result.push(part.image_file.url);
-                else if (part?.image?.b64_json) result.push(`data:image/png;base64,${part.image.b64_json}`);
+                else if (part?.image?.b64_json) result.push(`data:${b64Mime};base64,${part.image.b64_json}`);
               }
             } else if (typeof content === 'string') {
               // content 是字符串：用正则提取所有 http(s) 图片URL
@@ -1437,7 +1784,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
                       const v = val[k];
                       if (v.startsWith('http') || v.startsWith('data:image')) {
                         if (k === 'b64_json' || k === 'b64Json' || k === 'base64') {
-                          found.push(`data:image/png;base64,${v}`);
+                          found.push(`data:${b64Mime};base64,${v}`);
                         } else {
                           found.push(v);
                         }
@@ -1650,7 +1997,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
                 } else {
                   // 普通图生图：只保留 field=image 一种方案，避免多变体探测扣费
                   // 服装改色且启用了用户蒙版：携带真实蒙版做区域重绘
-                  const hasUserMask = task.featureId === 'design-recolor' && task.maskEnabled && task.maskDataUrl;
+                  const hasUserMask = (task.featureId === 'design-recolor' || _isGpt26Task) && task.maskEnabled && task.maskDataUrl;
                   attempts.push({
                     label: hasUserMask ? 'edits 基础 · field=image（带用户蒙版）' : 'edits 基础 · field=image',
                     mode: 'edits',
@@ -1865,12 +2212,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
                     // edits 端点加 mask：有用户蒙版则用真实蒙版（白=重绘），否则全透明（编辑整张图）
                     if (attempt.extraParams.__useMask === 'true') {
-                      if (task.maskEnabled && task.maskDataUrl && task.featureId === 'design-recolor') {
+                      if (task.maskEnabled && task.maskDataUrl && (task.featureId === 'design-recolor' || _isGpt26Task)) {
                         // 用户涂抹的真实蒙版：base64 dataURL -> File
                         try {
                           // inpaint 模型要求 mask 与 image 严格同尺寸，需把用户蒙版缩放到压缩后 image 的尺寸
-                          let maskFile = await maskDataUrlToFile(task.maskDataUrl);
-                          if (isInpaintModel && imageEditFiles.length > 0) {
+                          // gpt-image-2.6：官方语义是"透明区=要重绘"，需把本地"白=重绘"翻成透明
+                          let maskFile = _isGpt26Task
+                            ? await maskDataUrlToOpenAIFile(task.maskDataUrl)
+                            : await maskDataUrlToFile(task.maskDataUrl);
+                          if ((isInpaintModel || _isGpt26Task) && imageEditFiles.length > 0) {
                             try {
                               const target = await getImageNaturalSize(imageEditFiles[0]);
                               maskFile = await resizeMaskFile(maskFile, target.width, target.height);
@@ -1931,6 +2281,26 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
                     if (variant.body.size) fd.append('size', String(variant.body.size));
                     if (variant.body.quality) fd.append('quality', String(variant.body.quality));
                     if (variant.body.negative_prompt) fd.append('negative_prompt', String(variant.body.negative_prompt));
+                    // background：图生图（edits / generations-form）此前没发，导致 2.5/2.6 的“透明背景”在图生图下失效
+                    if (variant.body.background) fd.append('background', String(variant.body.background));
+
+                    // ===== gpt-image-2.6 专属参数透传（仅 body 中实际存在时 append；2 / 2.5 不赋值故不受影响） =====
+                    if (variant.body.complexity) fd.append('complexity', String(variant.body.complexity));
+                    if (variant.body.output_format) fd.append('output_format', String(variant.body.output_format));
+                    if (variant.body.output_compression !== undefined) fd.append('output_compression', String(variant.body.output_compression));
+                    if (variant.body.frame_count !== undefined) fd.append('frame_count', String(variant.body.frame_count));
+                    if (variant.body.frame_duration_ms !== undefined) fd.append('frame_duration_ms', String(variant.body.frame_duration_ms));
+
+                    // ===== gpt-image-2.6 markup 标注层（透明 PNG，圈出要修改的区域；仅 2.6） =====
+                    // 与 mask 二选一：mask 是逐像素掩码，更精确，两者同时传可能冲突
+                    if (isGpt26Model && task.markupDataUrl && !(task.maskEnabled && task.maskDataUrl)) {
+                      try {
+                        const mkFile = await maskDataUrlToFile(task.markupDataUrl);
+                        fd.append('markup', mkFile, 'markup.png');
+                      } catch (e) {
+                        logger.warn(`${debugPrefix} markup 注入失败，已跳过：${String(e)}`);
+                      }
+                    }
 
                     // 额外参数（跳过内部标记 __useMask）
                     for (const [k, v] of Object.entries(attempt.extraParams)) {
@@ -2237,6 +2607,48 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
               // eslint-disable-next-line no-console
               logger.warn(`${debugPrefix}   完整错误响应:`, String(responseText));
 
+              // 429 限流：团队合计 >100 请求/分钟，继续重试只会被限更久，直接终止
+              if (res.status === 429) {
+                lastError = `触发限流（HTTP 429）：该 API Key 团队合计超过 100 请求/分钟。请降低并发或稍后重试，多开 Key 不会提高额度。`;
+                lastFullError = responseText;
+                triedEndpoints = endpoints.length + 1;
+                break;
+              }
+
+              // GIF 帧 sheet 放不下：size 与 frame_count 的组合超出上游 sheet 画布上限（1K 能出、2K 放不下就是它），
+              // 相同参数重试必然继续失败且照常计费 → 直接终止
+              if (isGpt26Model && String(body.output_format || '') === 'gif' && /No supported sheet fits/i.test(responseText)) {
+                lastError = `GIF 帧画布放不下：当前 ${sizeStr} + ${String(body.frame_count)} 帧超出上游 sheet 上限。请把尺寸降到 1K（如 1024×1024）或把帧数减到 2~4；需要精确大尺寸请改用 PNG/JPEG/WebP。`;
+                lastFullError = responseText;
+                triedEndpoints = endpoints.length + 1;
+                break;
+              }
+
+              // 内容安全拦截：解析 error.moderation_details，区分输入阶段（提示词/参考图）还是输出阶段
+              const moderationStage = (() => {
+                try {
+                  const j = JSON.parse(responseText);
+                  const md = j?.error?.moderation_details;
+                  if (!md || typeof md !== 'object') return '';
+                  const s = md.stage || md.moderation_stage;
+                  if (typeof s === 'string') return s.toLowerCase();
+                  if (md.input) return 'input';
+                  if (md.output) return 'output';
+                } catch { /* 非 JSON 时忽略 */ }
+                return '';
+              })();
+              if (errInfo.code === 'moderation_blocked' || /moderation_blocked|rejected by the safety system/i.test(responseText)) {
+                const stageText = moderationStage.includes('input')
+                  ? '输入阶段（提示词或参考图）被拦'
+                  : moderationStage.includes('output')
+                    ? '输出阶段（生成结果）被拦'
+                    : '输入或输出阶段被拦';
+                lastError = `内容安全拦截（${stageText}）：${errMsg}\n换一张参考图或改写提示词后重试；原样重试会再次被拒并继续计费。`;
+                lastFullError = responseText;
+                triedEndpoints = endpoints.length + 1;
+                break;
+              }
+
               // 内容安全策略拒绝（HTTP 451 / content safety / safety policy）等"重试必再被拒"的错误：
               // 内容未变，降级变体/换端点照样被拒，且每次请求都会计费 → 立即终止所有变体与端点，避免重复扣费
               const errMsgLower = errMsg.toLowerCase();
@@ -2256,6 +2668,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
               // 上游该模型渠道不可用，重试/降级变体/换端点必再失败，且请求已计费 → 立即终止，避免重复扣费
               if (
                 res.status === 503 ||
+                res.status === 502 ||
+                res.status === 500 ||
                 errMsgLower.includes('无可用渠道') ||
                 errMsgLower.includes('no available distributor') ||
                 errMsgLower.includes('no available channel') ||
@@ -2263,6 +2677,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
               ) {
                 lastError = `HTTP ${res.status}: ${errMsg}`;
                 lastFullError = responseText;
+                lastFailureReason = 'channel';
                 triedEndpoints = endpoints.length + 1;  // 终止所有端点重试
                 break;  // 跳出变体循环，不再降级
               }
@@ -2291,6 +2706,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
               // 404 / 401 / 405：跳过当前 endpoint，试下一个
               if (res.status === 404 || res.status === 401 || res.status === 405) {
+                if (!lastFailureReason) lastFailureReason = 'endpoint';
                 break;
               }
 
@@ -2303,6 +2719,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
                 break; // 跳出变体循环，外层会继续下一个 endpoint
               }
               // 所有 endpoint 所有变体都失败了
+              if (res.status === 400 && !lastFailureReason) lastFailureReason = 'param';
               throw new Error(lastError);
             }
 
@@ -2322,7 +2739,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             logger.info(`${debugPrefix}   ✅ 响应数据:`, String(data));
 
             // ===== 使用统一解析函数提取图片 =====
-             const parsedImages = parseImagesFromResponse(data);
+             const parsedImages = parseImagesFromResponse(data, b64MimeForOutputFormat(variant.body?.output_format));
              // eslint-disable-next-line no-console
              logger.info(`${debugPrefix}   解析到图片数量:`, { arg0: parsedImages.length, arg1: `(请求 n=${body.n || 1})` });
              if (parsedImages.length === 0 && res.ok) {
@@ -2342,6 +2759,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
              if (parsedImages.length > 0) {
               images = parsedImages;
               successEndpoint = endpoint;
+              // 2.6：记录 usage / revised_prompt（仅 2.6，其他模型不动）
+              if (_isGpt26Task) {
+                addUsage((data as any)?.usage);
+                const rp = (data as any)?.data?.[0]?.revised_prompt ?? (data as any)?.revised_prompt;
+                if (typeof rp === 'string' && rp.trim()) revisedPromptForTask = rp.trim();
+                if ((data as any)?.svg_usage) {
+                  // eslint-disable-next-line no-console
+                  logger.info(`${debugPrefix}   svg_usage（单独按 svg.model 计价）:`, String(JSON.stringify((data as any).svg_usage)));
+                }
+              }
               successVariantBody = { ...variant.body };
               endpointSucceeded = true;
               // eslint-disable-next-line no-console
@@ -2514,8 +2941,24 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
                 // 多图时不追加 images[0]/image_0 等冗余字段，避免后端解析错误
                 // edits 端点加 mask（全透明）
                 if (extraParams.__useMask === 'true') {
-                  const mask = await getMaskFile(maskFileCache);
-                  fd.append('mask', mask, mask.name);
+                  // gpt-image-2.6 专属：补齐/多张时也带用户真实蒙版（转成官方"透明=重绘"语义）
+                  if (_isGpt26Task && task.maskEnabled && task.maskDataUrl) {
+                    try {
+                      let mf = await maskDataUrlToOpenAIFile(task.maskDataUrl);
+                      if (imageEditFiles.length > 0) {
+                        const t = await getImageNaturalSize(imageEditFiles[0]);
+                        mf = await resizeMaskFile(mf, t.width, t.height);
+                      }
+                      fd.append('mask', mf, mf.name);
+                    } catch (e) {
+                      logger.warn(`${debugPrefix}   ⚠️ 2.6 补齐蒙版解析失败，回退全透明mask:`, String(e));
+                      const mask = await getMaskFile(maskFileCache);
+                      fd.append('mask', mask, mask.name);
+                    }
+                  } else {
+                    const mask = await getMaskFile(maskFileCache);
+                    fd.append('mask', mask, mask.name);
+                  }
                 }
                 if (!isVarEndpoint) {
                   let promptText = String(successVariantBodyForFill.prompt || '');
@@ -2539,6 +2982,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
                 if (successVariantBodyForFill.size) fd.append('size', String(successVariantBodyForFill.size));
                 if (successVariantBodyForFill.quality) fd.append('quality', String(successVariantBodyForFill.quality));
                 if (successVariantBodyForFill.negative_prompt) fd.append('negative_prompt', String(successVariantBodyForFill.negative_prompt));
+                // 补齐同样必须带 background，否则补齐图与主图背景不一致（透明失效）
+                if (successVariantBodyForFill.background) fd.append('background', String(successVariantBodyForFill.background));
+                // ===== gpt-image-2.6 补齐保持主请求一致（仅 body 中有值时 append，避免补齐图与主图规格不一致） =====
+                if (successVariantBodyForFill.complexity) fd.append('complexity', String(successVariantBodyForFill.complexity));
+                if (successVariantBodyForFill.output_format) fd.append('output_format', String(successVariantBodyForFill.output_format));
+                if (successVariantBodyForFill.output_compression !== undefined) fd.append('output_compression', String(successVariantBodyForFill.output_compression));
+                if (successVariantBodyForFill.frame_count !== undefined) fd.append('frame_count', String(successVariantBodyForFill.frame_count));
+                if (successVariantBodyForFill.frame_duration_ms !== undefined) fd.append('frame_duration_ms', String(successVariantBodyForFill.frame_duration_ms));
+                if (isGpt26Model && task.markupDataUrl && !(task.maskEnabled && task.maskDataUrl)) {
+                  try {
+                    const mkFile = await maskDataUrlToFile(task.markupDataUrl);
+                    fd.append('markup', mkFile, 'markup.png');
+                  } catch { /* markup 注入失败不影响补齐 */ }
+                }
                 for (const [k, v] of Object.entries(extraParams)) {
                   if (k.startsWith('__')) continue;
                   fd.append(k, v);
@@ -2563,10 +3020,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
               const text = await res.text();
               let data: any = null;
               try { data = JSON.parse(text); } catch { /* ignore */ }
-              const parsed = parseImagesFromResponse(data);
+              const parsed = parseImagesFromResponse(data, b64MimeForOutputFormat(successVariantBodyForFill?.output_format));
               if (parsed.length > 0) {
                 images.push(...parsed);
                 singleSuccess = true;
+                if (_isGpt26Task) addUsage((data as any)?.usage);
                 logger.info(`${debugPrefix}    补齐 [${i + 1}/${remaining}] 成功，返回 ${parsed.length} 张`);
               } else {
                 logger.warn(`${debugPrefix}    补齐 [${i + 1}/${remaining}] 响应成功但未解析到图片`);
@@ -2707,7 +3165,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
                 let data: any = null;
                 try { data = JSON.parse(responseText); } catch { /* 忽略 */ }
 
-                const parsedImages = parseImagesFromResponse(data);
+                const parsedImages = parseImagesFromResponse(data, b64MimeForOutputFormat(variant.body?.output_format));
                  if (parsedImages.length === 0 && res.ok) {
                    logger.warn(`${debugPrefix}   ⚠️ n=1降级模式 HTTP成功但未解析到图片，原始响应前2000字:`);
                    logger.warn(`${debugPrefix}   ${String(responseText.slice(0, 2000))}`);
@@ -2778,11 +3236,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           }
         }
 
-        // 图生图模式下失败，给出明确提示，避免用户误以为是图生图实际是文生图
+        // 图生图模式下失败，按失败原因归类提示，避免把"渠道临时不可用(503)"误判成"模型不支持图生图"
         if (isImageEditMode) {
-          const imgErr = lastError
-            ? `${lastError}\n\n（图生图请求失败，所有图生图端点均不可用。该 API 可能不支持图生图功能，请检查 API 配置或更换模型）`
-            : '图生图失败，所有图生图端点均不可用。请检查 API 是否支持图生图功能，或尝试切换模型';
+          const channelNote = '上游渠道暂时不可用（503/502/500 或无可用渠道）：通常是该 API 分组下编辑(edits)渠道掉线或临时熔断，不代表模型不支持图生图。可稍后重试；若持续，请到「API接口」页检查该分组渠道/余额，或更换模型与 API 配置。';
+          const endpointNote = '图生图端点在该 API 上返回 404/401/405：该中转可能未开放图生图(edits)接口，请检查 API 配置或更换支持图生图的模型。';
+          const paramNote = '图生图请求被上游按参数拒绝：请核对参考图格式/大小及所选分辨率、质量后重试。';
+          const networkNote = '请求连接被中断（Failed to fetch / 空响应）：已验证网关域名可达、跨域预检放行，问题出在图生图(edits)上游渠道或上传链路。文生图能出不代表图生图渠道可用；可换一个 API 配置/模型验证，或检查本机代理与网络。';
+          const fallbackNote = '图生图失败，所有图生图端点均不可用；请检查 API 是否支持图生图功能，或尝试切换模型。';
+          const reasonNotes: Record<string, string> = {
+            channel: channelNote,
+            endpoint: endpointNote,
+            param: paramNote,
+            network: networkNote,
+          };
+          const reasonNote = reasonNotes[lastFailureReason] || fallbackNote;
+          const imgErr = lastError ? `${lastError}\n\n（${reasonNote}）` : reasonNote;
           throw new Error(imgErr);
         }
 
@@ -2882,11 +3350,27 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }));
 
       if (apiConfig) markChannelHealthy(apiConfig.id);
+      // 2.6 专属：把本次 usage 与估算费用写回任务（供任务面板核对，其他模型不写）
+      const gpt26UsageUpdate: Partial<ITask> = {};
+      if (_isGpt26Task && usageAcc) {
+        const acc = usageAcc as { input: number; output: number; text: number; image: number };
+        gpt26UsageUpdate.lastUsage = {
+          inputTokens: acc.input,
+          outputTokens: acc.output,
+          totalTokens: acc.input + acc.output,
+          textTokens: acc.text,
+          imageTokens: acc.image,
+          // 官方单价：输出图 $30/M token，参考图输入 $8/M，文本输入 $5/M
+          costUsd: (acc.output * 30 + acc.image * 8 + acc.text * 5) / 1e6,
+        };
+      }
+      if (_isGpt26Task && revisedPromptForTask) gpt26UsageUpdate.revisedPrompt = revisedPromptForTask;
       setTasks(prev => prev.map(t => {
         if (t.id === taskId) {
           const combinedResults = append ? [...t.results, ...newResults] : newResults;
           return {
             ...t,
+            ...gpt26UsageUpdate,
             status: 'completed',
             results: combinedResults.slice(0, 20),
             errorMsg: undefined,
@@ -2909,6 +3393,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         apiConfig: apiConfig ? { id: apiConfig.id, type: apiConfig.type, baseUrl: apiConfig.baseUrl } : null,
       }));
       logger.error('Generate failed:', errorMsg);
+
+      // 连接层中断（Failed to fetch / 空响应 / 超时 / 跨域预检失败）：未走到上游业务响应
+      if (!lastFailureReason && /failed to fetch|empty response|ERR_EMPTY|网络错误|CORS|network|abort|timeout|超时|中断/i.test(errorMsg)) {
+        lastFailureReason = 'network';
+      }
 
       // ② 错误分类：归类为可读文案 + 修复建议
       const cls = classifyError(`${errorMsg}\n${lastError || ''}`);
@@ -2994,14 +3483,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
     const s = (modelId || '').toLowerCase();
 
+    // gpt-image-2.6 系列（更精确的匹配放前面）
+    if (s.includes('gpt-image-2.6-flare') || s.includes('gpt-image-2.6-sunburst') || s.includes('gpt-image-2-6')) {
+      const key = matchModelPresetKey(modelId);
+      if (key && MODEL_QUALITIES[key]) return MODEL_QUALITIES[key];
+      return MODEL_QUALITIES['gpt-image-2.6-flare'];
+    }
+
     // gpt-image-2.5 系列（更精确的匹配放前面）
     if (s.includes('gpt-image-2.5-flare') || s.includes('gpt-image-2.5-sunburst') || s.includes('gpt-image-2-5')) {
       const key = matchModelPresetKey(modelId);
       if (key && MODEL_QUALITIES[key]) return MODEL_QUALITIES[key];
     }
 
-    // gpt-image-2 系列（不包含 2.5）
-    if ((s.includes('gpt-image-2') || s.includes('gpt_image_2')) && !s.includes('gpt-image-2.5') && !s.includes('gpt-image-2-5')) {
+    // gpt-image-2 系列（不包含 2.5 / 2.6）
+    if ((s.includes('gpt-image-2') || s.includes('gpt_image_2')) && !s.includes('gpt-image-2.5') && !s.includes('gpt-image-2-5') && !s.includes('gpt-image-2.6') && !s.includes('gpt-image-2-6')) {
       return MODEL_QUALITIES['gpt-image-2'] || [];
     }
 
@@ -3662,6 +4158,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     loadTextOptimizeModels,
     generateVideoTask,
     applyFeature,
+    remoteSync,
   }), [
     projects, currentProjectId, currentProject, setCurrentProjectId,
     addProject, renameProject, deleteProject, duplicateProject, toggleShareProject,
@@ -3671,6 +4168,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     apiConfigs, updateApiConfig, verifyApiConfig,
     presets, applyPreset, savePreset, duplicatePreset,
     textOptimizeConfig, updateTextOptimizeConfig, addTextOptimizeModel, removeTextOptimizeModel,
+    remoteSync,
   ]);
 
   return <AppContext.Provider value={value}>{children}</AppContext.Provider>;

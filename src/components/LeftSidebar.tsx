@@ -44,7 +44,7 @@ import {
 import { Badge } from '@/components/ui/badge';
 import { useApp } from '@/context/AppContext';
 import FeaturePicker from '@/components/FeaturePicker';
-import { getResolutionGroups } from '@/data/models';
+import { getResolutionGroups, type ITask } from '@/data/models';
 import { useNavigate } from 'react-router-dom';
 
 export default function LeftSidebar() {
@@ -86,13 +86,56 @@ export default function LeftSidebar() {
     return list.find(q => q.startsWith('High')) || list[0] || 'High（模型原生高质量 · PNG 无损）';
   });
   const [selectedBackground, setSelectedBackground] = useState('Auto（自动）');
-  const isGpt25Model = selectedModel.includes('gpt-image-2.5') || selectedModel.includes('gpt_image_2.5');
+  const isGptHighTierModel =
+    selectedModel.includes('gpt-image-2.5') || selectedModel.includes('gpt_image_2.5') ||
+    selectedModel.includes('gpt-image-2.6') || selectedModel.includes('gpt_image_2.6');
   const [imageCount, setImageCount] = useState(4);
   const [customCount, setCustomCount] = useState('');
   const [showCustomCount, setShowCustomCount] = useState(false);
   const [totalPrompt, setTotalPrompt] = useState('保持人物、服装与构图不变，仅迁移光影与色调，商业电商摄影，高画质，自然肤色。');
   const [showNegativePrompt, setShowNegativePrompt] = useState(false);
   const [negativePrompt, setNegativePrompt] = useState('');
+
+  // ===== gpt-image-2.6 专属参数（仅选中 2.6 模型时才附带进任务数据，不影响其他模型） =====
+  const [selectedComplexity, setSelectedComplexity] = useState<'low' | 'medium' | 'high' | 'auto'>('auto');
+  // 用户是否手动改过 complexity：未改过时不写入任务，由请求层按图生图/文生图给默认值
+  const [complexityTouched, setComplexityTouched] = useState(false);
+  const [selectedOutputFormat, setSelectedOutputFormat] = useState<'png' | 'jpeg' | 'webp' | 'gif' | 'svg'>('png');
+  const [selectedOutputCompression, setSelectedOutputCompression] = useState('');
+  const [selectedFrameCount, setSelectedFrameCount] = useState('');
+  const [selectedFrameDurationMs, setSelectedFrameDurationMs] = useState('');
+  const [selectedSvgModel, setSelectedSvgModel] = useState('');
+  const [selectedMarkupDataUrl, setSelectedMarkupDataUrl] = useState('');
+  const [customSizeActive, setCustomSizeActive] = useState(false);
+  const [customSizeW, setCustomSizeW] = useState('2048');
+  const [customSizeH, setCustomSizeH] = useState('2048');
+  const isGpt26Model = selectedModel.includes('gpt-image-2.6') || selectedModel.includes('gpt_image_2.6');
+  // gpt-image-2.6 自定义像素尺寸：前端按官方四规则实时预警（请求层还会再拦一次）
+  const customSizeError = (() => {
+    if (!isGpt26Model || !customSizeActive) return '';
+    const w = parseInt(customSizeW, 10);
+    const h = parseInt(customSizeH, 10);
+    if (!w || !h) return '请输入宽高';
+    const errs: string[] = [];
+    if (w % 16 !== 0 || h % 16 !== 0) errs.push('宽高需为 16 的倍数');
+    if (w > 3840 || h > 3840) errs.push('单边不得超过 3840');
+    if (Math.max(w / h, h / w) > 3) errs.push('比例需在 1:3 ~ 3:1');
+    if (w * h < 655360) errs.push('总像素需 ≥ 655360');
+    return errs.join('；');
+  })();
+  const effectiveRatio = (isGpt26Model && customSizeActive && customSizeW && customSizeH)
+    ? `自定义 · ${customSizeW}×${customSizeH}`
+    : selectedRatio;
+  const gpt26Params: Partial<ITask> = isGpt26Model ? {
+    // complexity 只有用户显式选过才写入；auto 表示由图生图/文生图场景决定（medium / high）
+    ...((complexityTouched && selectedComplexity !== 'auto') ? { complexity: selectedComplexity } : {}),
+    outputFormat: selectedOutputFormat,
+    outputCompression: selectedOutputCompression === '' ? undefined : Math.max(0, Math.min(100, parseInt(selectedOutputCompression) || 0)),
+    frameCount: selectedFrameCount === '' ? undefined : Math.max(2, Math.min(16, parseInt(selectedFrameCount) || 9)),
+    frameDurationMs: selectedFrameDurationMs === '' ? undefined : Math.max(20, parseInt(selectedFrameDurationMs) || 200),
+    svgModel: selectedOutputFormat === 'svg' ? (selectedSvgModel.trim() || 'gpt-6-luna') : undefined,
+    markupDataUrl: selectedMarkupDataUrl || undefined,
+  } : {};
 
   // Batch settings
   const [startRow, setStartRow] = useState(1);
@@ -113,14 +156,15 @@ export default function LeftSidebar() {
     setNewTaskParams({
       model: selectedModel,
       modelLabel,
-      ratio: selectedRatio,
+      ratio: effectiveRatio,
       quality: selectedQuality,
       background: selectedBackground,
       imageCount: showCustomCount ? parseInt(customCount) || 1 : imageCount,
       prompt: totalPrompt,
       negativePrompt: showNegativePrompt ? negativePrompt : undefined,
+      ...gpt26Params,
     });
-  }, [selectedModel, selectedRatio, selectedQuality, selectedBackground, imageCount, showCustomCount, customCount, totalPrompt, negativePrompt, showNegativePrompt, activeModels, setNewTaskParams]);
+  }, [selectedModel, effectiveRatio, selectedQuality, selectedBackground, imageCount, showCustomCount, customCount, totalPrompt, negativePrompt, showNegativePrompt, selectedComplexity, complexityTouched, selectedOutputFormat, selectedOutputCompression, selectedFrameCount, selectedFrameDurationMs, selectedSvgModel, selectedMarkupDataUrl, isGpt26Model, activeModels, setNewTaskParams]);
 
   const handleModelChange = (modelId: string) => {
     setSelectedModel(modelId);
@@ -135,10 +179,11 @@ export default function LeftSidebar() {
     applyParamsToAll({
       model: selectedModel,
       modelLabel,
-      ratio: selectedRatio,
+      ratio: effectiveRatio,
       quality: selectedQuality,
       background: selectedBackground,
       imageCount: showCustomCount ? parseInt(customCount) || 1 : imageCount,
+      ...gpt26Params,
     });
     toast.success('参数已应用到全部任务');
   };
@@ -183,6 +228,7 @@ export default function LeftSidebar() {
       imageCount: showCustomCount ? parseInt(customCount) || 1 : imageCount,
       prompt: totalPrompt,
       negativePrompt,
+      ...gpt26Params,
     });
     toast.success('预设已保存');
     setSavePresetOpen(false);
@@ -241,6 +287,7 @@ export default function LeftSidebar() {
       imageCount: showCustomCount ? parseInt(customCount) || 1 : imageCount,
       prompt: totalPrompt,
       negativePrompt: showNegativePrompt ? negativePrompt : undefined,
+      ...gpt26Params,
     });
     toast.success('已新增 1 个任务');
   };
@@ -332,7 +379,7 @@ export default function LeftSidebar() {
               onValueChange={handleModelChange}
               disabled={activeModels.length === 0}
             >
-              <SelectTrigger className="h-9 text-sm">
+              <SelectTrigger className="h-9 text-sm w-full min-w-0 [&>span]:truncate">
                 <SelectValue placeholder={activeModels.length === 0 ? '请先配置API并添加模型' : '选择模型'} />
               </SelectTrigger>
               <SelectContent>
@@ -428,8 +475,15 @@ export default function LeftSidebar() {
 
             <div className="space-y-2">
               <label className="text-xs text-muted-foreground">比例与分辨率</label>
-              <Select value={selectedRatio} onValueChange={setSelectedRatio}>
-                <SelectTrigger className="h-9 text-sm">
+              <Select
+                value={isGpt26Model && customSizeActive ? '__custom__' : selectedRatio}
+                onValueChange={(v) => {
+                  if (v === '__custom__') { setCustomSizeActive(true); return; }
+                  setCustomSizeActive(false);
+                  setSelectedRatio(v);
+                }}
+              >
+                <SelectTrigger className="h-9 text-sm w-full min-w-0 [&>span]:truncate">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent className="max-h-[420px]">
@@ -443,16 +497,43 @@ export default function LeftSidebar() {
                       ))}
                     </div>
                   ))}
+                  {isGpt26Model && (
+                    <SelectItem value="__custom__" className="text-sm">自定义像素（W×H，符合官方四规则）</SelectItem>
+                  )}
                 </SelectContent>
               </Select>
+              {isGpt26Model && customSizeActive && (
+                <div className="space-y-1.5">
+                  <div className="grid grid-cols-2 gap-2">
+                    <Input
+                      value={customSizeW}
+                      onChange={(e) => setCustomSizeW(e.target.value.replace(/[^\d]/g, ''))}
+                      placeholder="宽 W"
+                      className="h-9 text-sm"
+                    />
+                    <Input
+                      value={customSizeH}
+                      onChange={(e) => setCustomSizeH(e.target.value.replace(/[^\d]/g, ''))}
+                      placeholder="高 H"
+                      className="h-9 text-sm"
+                    />
+                  </div>
+                  <div className="text-[11px] text-muted-foreground">
+                    官方四规则：宽高均为 16 的倍数；单边 ≤ 3840；比例 1:3~3:1；总像素 ≥ 655360（约 810×810）。
+                  </div>
+                  {customSizeError && (
+                    <div className="text-[11px] text-destructive">不合规：{customSizeError}</div>
+                  )}
+                </div>
+              )}
             </div>
 
-            {isGpt25Model ? (
+            {isGptHighTierModel ? (
               <div className="grid grid-cols-2 gap-2">
                 <div className="space-y-2">
                   <label className="text-xs text-muted-foreground">图片质量</label>
                   <Select value={selectedQuality} onValueChange={setSelectedQuality}>
-                    <SelectTrigger className="h-9 text-sm">
+                    <SelectTrigger className="h-9 text-sm w-full min-w-0 [&>span]:truncate">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
@@ -465,7 +546,7 @@ export default function LeftSidebar() {
                 <div className="space-y-2">
                   <label className="text-xs text-muted-foreground">背景</label>
                   <Select value={selectedBackground} onValueChange={setSelectedBackground}>
-                    <SelectTrigger className="h-9 text-sm">
+                    <SelectTrigger className="h-9 text-sm w-full min-w-0 [&>span]:truncate">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
@@ -480,7 +561,7 @@ export default function LeftSidebar() {
               <div className="space-y-2">
                 <label className="text-xs text-muted-foreground">图片质量</label>
                 <Select value={selectedQuality} onValueChange={setSelectedQuality}>
-                  <SelectTrigger className="h-9 text-sm">
+                  <SelectTrigger className="h-9 text-sm w-full min-w-0 [&>span]:truncate">
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
@@ -489,6 +570,122 @@ export default function LeftSidebar() {
                     ))}
                   </SelectContent>
                 </Select>
+              </div>
+            )}
+            {isGpt26Model && (
+              <div className="mt-2 pt-2 border-t border-border/40 space-y-2">
+                <div className="text-xs font-medium text-foreground">GPT-IMAGE-2.6 专属参数</div>
+                <div className="grid grid-cols-2 gap-2">
+                  <div className="space-y-2 min-w-0">
+                    <label className="text-xs text-muted-foreground truncate block">复杂度 complexity</label>
+                    <Select value={selectedComplexity} onValueChange={(v) => { setSelectedComplexity(v as 'low' | 'medium' | 'high' | 'auto'); setComplexityTouched(true); }}>
+                      <SelectTrigger className="h-9 text-sm w-full min-w-0 [&>span]:truncate"><SelectValue /></SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="auto" className="text-sm">默认（按场景自动）</SelectItem>
+                        <SelectItem value="low" className="text-sm">低 low</SelectItem>
+                        <SelectItem value="medium" className="text-sm">中 medium</SelectItem>
+                        <SelectItem value="high" className="text-sm">高 high</SelectItem>
+                      </SelectContent>
+                    </Select>
+                    <p className="text-[10px] text-muted-foreground/80 leading-tight break-words">默认：图生图 medium / 文生图 high；high 加大生成前规划,可能引入额外改动。</p>
+                  </div>
+                  <div className="space-y-2 min-w-0">
+                    <label className="text-xs text-muted-foreground truncate block">输出格式 output_format</label>
+                    <Select value={selectedOutputFormat} onValueChange={(v) => setSelectedOutputFormat(v as 'png' | 'jpeg' | 'webp' | 'gif' | 'svg')}>
+                      <SelectTrigger className="h-9 text-sm w-full min-w-0 [&>span]:truncate"><SelectValue /></SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="png" className="text-sm">PNG（默认，支持透明）</SelectItem>
+                        <SelectItem value="jpeg" className="text-sm">JPEG（体积小）</SelectItem>
+                        <SelectItem value="webp" className="text-sm">WebP（支持透明）</SelectItem>
+                        <SelectItem value="gif" className="text-sm">GIF（动画）</SelectItem>
+                        <SelectItem value="svg" className="text-sm">SVG（仅文生图 n=1）</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                </div>
+                {(selectedOutputFormat === 'jpeg' || selectedOutputFormat === 'webp') && (
+                  <div className="space-y-2">
+                    <label className="text-xs text-muted-foreground">压缩率 output_compression（0-100）</label>
+                    <Input
+                      value={selectedOutputCompression}
+                      onChange={(e) => setSelectedOutputCompression(e.target.value.replace(/[^0-9]/g, ''))}
+                      onBlur={() => {
+                        if (selectedOutputCompression === '') return;
+                        const v = parseInt(selectedOutputCompression) || 0;
+                        setSelectedOutputCompression(String(Math.max(0, Math.min(100, v))));
+                      }}
+                      placeholder="留空=默认 85"
+                      className="h-9 text-sm"
+                    />
+                  </div>
+                )}
+                {selectedOutputFormat === 'gif' && (
+                  <div className="space-y-2">
+                    <div className="grid grid-cols-2 gap-2">
+                      <div className="space-y-2">
+                        <label className="text-xs text-muted-foreground">帧数 frame_count（2-16）</label>
+                        <Input
+                          value={selectedFrameCount}
+                          onChange={(e) => setSelectedFrameCount(e.target.value.replace(/[^0-9]/g, ''))}
+                          onBlur={() => {
+                            if (selectedFrameCount === '') return;
+                            const v = parseInt(selectedFrameCount) || 9;
+                            setSelectedFrameCount(String(Math.max(2, Math.min(16, v))));
+                          }}
+                          placeholder="留空=默认 9"
+                          className="h-9 text-sm"
+                        />
+                      </div>
+                      <div className="space-y-2">
+                        <label className="text-xs text-muted-foreground">每帧时长 frame_duration_ms</label>
+                        <Input
+                          value={selectedFrameDurationMs}
+                          onChange={(e) => setSelectedFrameDurationMs(e.target.value.replace(/[^0-9]/g, ''))}
+                          onBlur={() => {
+                            if (selectedFrameDurationMs === '') return;
+                            const v = parseInt(selectedFrameDurationMs) || 200;
+                            setSelectedFrameDurationMs(String(Math.max(20, v)));
+                          }}
+                          placeholder="留空=默认 200"
+                          className="h-9 text-sm"
+                        />
+                      </div>
+                    </div>
+                    <p className="text-[10px] text-muted-foreground/80">GIF 会把所有帧拼成一张 sheet，sheet 有画布上限：2K/4K 配多帧容易报 No supported sheet fits。GIF 建议 ≤1K 或把帧数减到 2~4，要精确尺寸请改用 PNG/JPEG。</p>
+                  </div>
+                )}
+                {selectedOutputFormat === 'svg' && (
+                  <div className="space-y-2">
+                    <label className="text-xs text-muted-foreground">SVG 撰写模型 svg.model</label>
+                    <Input
+                      value={selectedSvgModel}
+                      onChange={(e) => setSelectedSvgModel(e.target.value)}
+                      placeholder="留空=默认 gpt-6-luna"
+                      className="h-9 text-sm"
+                    />
+                    <p className="text-[11px] text-muted-foreground">仅文生图（无参考图）且 n=1 时生效；有参考图会自动回落 PNG。</p>
+                  </div>
+                )}
+                <div className="space-y-2">
+                  <label className="text-xs text-muted-foreground">编辑标注层 markup（可选，透明 PNG 圈出要改区域）</label>
+                  <div className="flex gap-2 items-center">
+                    <input
+                      type="file"
+                      accept="image/png"
+                      className="text-xs flex-1 min-w-0"
+                      onChange={(e) => {
+                        const f = e.target.files?.[0];
+                        if (!f) return;
+                        const reader = new FileReader();
+                        reader.onload = () => setSelectedMarkupDataUrl(String(reader.result || ''));
+                        reader.readAsDataURL(f);
+                      }}
+                    />
+                    {selectedMarkupDataUrl && (
+                      <Button variant="outline" size="sm" className="h-8 text-xs px-2" onClick={() => setSelectedMarkupDataUrl('')}>清除</Button>
+                    )}
+                  </div>
+                </div>
               </div>
             )}
           </div>

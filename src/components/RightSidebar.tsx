@@ -8,6 +8,7 @@ import { Badge } from '@/components/ui/badge';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { Image } from '@/components/ui/image';
 import ImageLightbox from '@/components/ImageLightbox';
+import { downloadOriginalImage, extFromMime } from '@/lib/api/downloadUtils';
 
 export default function RightSidebar() {
   const { tasks, selectedTaskId } = useApp();
@@ -54,16 +55,35 @@ export default function RightSidebar() {
       document.body.removeChild(a);
       toast.success(`已下载 ${format.toUpperCase()}`);
     } catch {
-      // 兜底：直接下载原始文件
+      // 兜底：直接下载原始文件，文件名必须跟随真实格式（否则 .jpg 内容可能是 webp/gif）
       const a = document.createElement('a');
       a.href = url;
-      a.download = fileName;
+      a.download = `FC-ai_${baseName}.${extFromMime(undefined, url)}`;
       a.target = '_blank';
       a.rel = 'noreferrer';
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
-      toast.success(`已下载 ${format.toUpperCase()}`);
+      toast.success('已下载（原始格式）');
+    }
+  };
+
+  // 原样下载：保留生成格式（webp / gif / svg / png / jpeg）
+  const handleDownloadOriginal = async (url: string, name: string) => {
+    const baseName = name.replace(/\.[^.]+$/, '');
+    try {
+      const ext = await downloadOriginalImage(url, `FC-ai_${baseName}`);
+      toast.success(`已下载原图（${ext.toUpperCase()}）`);
+    } catch {
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `FC-ai_${baseName}.${extFromMime(undefined, url)}`;
+      a.target = '_blank';
+      a.rel = 'noreferrer';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      toast.success('已下载原图');
     }
   };
 
@@ -219,6 +239,12 @@ export default function RightSidebar() {
               results[lightboxIndex!].url,
               `result_${selectedTask?.index ?? ''}_${lightboxIndex! + 1}`,
               'png',
+            )
+          }
+          onDownloadOriginal={() =>
+            handleDownloadOriginal(
+              results[lightboxIndex!].url,
+              `result_${selectedTask?.index ?? ''}_${lightboxIndex! + 1}`,
             )
           }
         />

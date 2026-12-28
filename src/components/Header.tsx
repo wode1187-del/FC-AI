@@ -26,6 +26,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { useApp } from '@/context/AppContext';
 import { logger } from '@lark-apaas/client-toolkit-lite';
+import { extFromMime, downloadOriginalImage, convertImageBlob } from '@/lib/api/downloadUtils';
 
 export default function Header() {
   const { taskStats, tasks } = useApp();
@@ -60,7 +61,11 @@ export default function Header() {
         try {
           const response = await fetch(result.url);
           const blob = await response.blob();
-          const url = URL.createObjectURL(blob);
+          const srcExt = extFromMime(blob.type, result.url);
+          const alreadyTarget = (format === 'jpg' && srcExt === 'jpg') || (format === 'png' && srcExt === 'png');
+          // 源格式与目标一致时直接保存原始字节；否则真正转码，避免“文件名 .jpg 内容却是 webp/gif”
+          const outBlob = alreadyTarget ? blob : await convertImageBlob(blob, format);
+          const url = URL.createObjectURL(outBlob);
           const a = document.createElement('a');
           a.href = url;
           a.download = `FC-ai_#${task.index}_${i + 1}.${format}`;
@@ -77,6 +82,50 @@ export default function Header() {
       }
     }
     toast.success(`已下载 ${count}/${total} 张 ${format.toUpperCase()} 图片`);
+  };
+
+  // 批量下载原图：完全保留生成格式（2.6 的 webp / gif / svg 不再被转成 jpg）
+  const handleBatchDownloadOriginal = async () => {
+    const completed = tasks.filter((t) => t.status === 'completed' && t.results.length > 0);
+    if (completed.length === 0) {
+      toast.warning('没有已完成的生成结果可供下载');
+      return;
+    }
+    const total = completed.reduce((sum, t) => sum + t.results.length, 0);
+    toast.info(`开始按原始格式下载 ${total} 张图片...`);
+
+    let count = 0;
+    const extCount: Record<string, number> = {};
+    for (const task of completed) {
+      for (let i = 0; i < task.results.length; i++) {
+        const result = task.results[i];
+        try {
+          const ext = await downloadOriginalImage(result.url, `FC-ai_#${task.index}_${i + 1}`);
+          extCount[ext] = (extCount[ext] || 0) + 1;
+          count++;
+        } catch (error) {
+          // 兜底：跨域 fetch 失败时用链接直接保存，后缀按真实格式
+          try {
+            const ext = extFromMime(undefined, result.url);
+            const a = document.createElement('a');
+            a.href = result.url;
+            a.download = `FC-ai_#${task.index}_${i + 1}.${ext}`;
+            a.target = '_blank';
+            a.rel = 'noreferrer';
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+            extCount[ext] = (extCount[ext] || 0) + 1;
+            count++;
+          } catch {
+            logger.error(`原图下载失败: task ${task.index} image ${i + 1}`);
+          }
+        }
+        await new Promise((r) => setTimeout(r, 150));
+      }
+    }
+    const summary = Object.entries(extCount).map(([ext, n]) => `${ext.toUpperCase()} ${n} 张`).join('、');
+    toast.success(`已下载 ${count}/${total} 张${summary ? '（' + summary + '）' : ''}`);
   };
 
   // 导出任务为 JSON
@@ -142,6 +191,7 @@ export default function Header() {
   const actionButtons = [
     { label: '批量下载 JPG', icon: Download, onClick: () => handleBatchDownload('jpg') },
     { label: '批量下载 PNG', icon: Download, onClick: () => handleBatchDownload('png') },
+    { label: '批量下载原图', icon: Download, onClick: handleBatchDownloadOriginal },
     { label: '导出行', icon: FileOutput, onClick: handleExportRows },
     { label: '终止', icon: XCircle, onClick: handleStopAll },
     { label: '导出截图', icon: Camera, onClick: handleExportScreenshot },
