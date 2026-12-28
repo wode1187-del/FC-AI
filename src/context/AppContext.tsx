@@ -570,25 +570,42 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
     // 兼容两种来源：完整导出包（有 app 字段）与 NAS 同步包
     const bundle = input as Partial<ConfigBundle>;
+    const appId = (bundle as { app?: unknown }).app;
+    if (typeof appId === 'string' && appId && appId !== CONFIG_BUNDLE_APP_ID) {
+      throw new Error(`这不是本工作台的配置文件（app=${appId}）`);
+    }
     const applied: string[] = [];
     const skipped: string[] = [];
 
     if (Array.isArray(bundle.apiConfigs) && bundle.apiConfigs.length > 0) {
-      setApiConfigsState(mergeRemoteApiConfigs(bundle.apiConfigs as IApiConfig[], MOCK_API_CONFIGS));
+      // 以「当前配置」为底，导入项按 id 覆盖：文件里没带的槽位保持现状，不会被清空
+      setApiConfigsState((prev) => mergeRemoteApiConfigs(bundle.apiConfigs as IApiConfig[], prev));
       applied.push(`接口配置 ${bundle.apiConfigs.length} 项`);
     } else {
       skipped.push('接口配置');
     }
 
     if (Array.isArray(bundle.customLoadedModels) && bundle.customLoadedModels.length > 0) {
-      setCustomLoadedModels((bundle.customLoadedModels as IModel[]).map(healGptImageHighTierParams));
+      const incomingModels = (bundle.customLoadedModels as IModel[]).map(healGptImageHighTierParams);
+      setCustomLoadedModels((prev) => {
+        const map = new Map<string, IModel>();
+        prev.forEach((m) => { if (m && m.id) map.set(m.id, m); });
+        incomingModels.forEach((m) => { if (m && m.id) map.set(m.id, m); });
+        return Array.from(map.values());
+      });
       applied.push(`模型 ${bundle.customLoadedModels.length} 个`);
     } else {
       skipped.push('模型库');
     }
 
     if (Array.isArray(bundle.activeModels) && bundle.activeModels.length > 0) {
-      setActiveModelsState((bundle.activeModels as IModel[]).filter((m) => m && m.id));
+      const incomingActive = (bundle.activeModels as IModel[]).filter((m) => m && m.id);
+      setActiveModelsState((prev) => {
+        const map = new Map<string, IModel>();
+        prev.forEach((m) => { if (m && m.id) map.set(m.id, m); });
+        incomingActive.forEach((m) => map.set(m.id, m));
+        return Array.from(map.values());
+      });
       applied.push(`启用模型 ${bundle.activeModels.length} 个`);
     }
 
@@ -598,12 +615,22 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
 
     if (Array.isArray(bundle.cloudRecolorConfigs) && bundle.cloudRecolorConfigs.length > 0) {
-      saveCloudRecolorConfigs(bundle.cloudRecolorConfigs as CloudRecolorConfig[]);
+      const cur = getCloudRecolorConfigs();
+      const map = new Map<string, CloudRecolorConfig>();
+      cur.forEach((c) => { if (c && c.id) map.set(c.id, c); });
+      (bundle.cloudRecolorConfigs as CloudRecolorConfig[]).forEach((c) => { if (c && c.id) map.set(c.id, c); });
+      saveCloudRecolorConfigs(Array.from(map.values()));
       applied.push(`云端换色 API ${bundle.cloudRecolorConfigs.length} 条`);
     }
 
     if (Array.isArray(bundle.presets) && bundle.presets.length > 0) {
-      setPresets(bundle.presets as IPreset[]);
+      const incomingPresets = bundle.presets as IPreset[];
+      setPresets((prev) => {
+        const map = new Map<string, IPreset>();
+        prev.forEach((p) => { if (p && p.id) map.set(p.id, p); });
+        incomingPresets.forEach((p) => { if (p && p.id) map.set(p.id, p); });
+        return Array.from(map.values());
+      });
       applied.push(`参数预设 ${bundle.presets.length} 个`);
     }
 

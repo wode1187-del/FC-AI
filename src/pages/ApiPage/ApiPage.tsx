@@ -253,6 +253,8 @@ export default function ApiPage() {
       const text = await file.text();
       const parsed = JSON.parse(text);
       const { applied, skipped } = importConfigBundle(parsed);
+      // 云端换色用的是页面内 state，导入后需要手动同步一次才能看到
+      setCloudList(getCloudRecolorConfigs());
       toast.success(`已导入：${applied.join('、')}${skipped.length ? `（未包含：${skipped.join('、')}）` : ''}`);
       if (applied.some((item) => item.includes('预设') || item.includes('收藏'))) {
         toast.info('自定义预设与收藏需刷新页面后生效');
