@@ -1958,8 +1958,115 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
       let endpointSucceeded = false;
 
+      // ===== 全并发快路径（图生图多张，且该渠道参数已被缓存验证） =====
+      // 为什么：同一渠道的 edits 形状（endpoint/format/field）一旦验证过就稳定，多张时再用"第 1 张探路"纯属白等。
+      // 这里直接把 N 张同时发出去，总耗时≈单张；若全部失败则自动回落到下面的探路主流程，安全性不丢。
+      // 【隔离边界】只处理 edits/formdata 单图策略；gemini/volc 双槽、带蒙版改色、追加模式一律不走快路径。
+      const cachedStratForPrefetch = apiConfig.cachedImageEditStrategy;
+      const cfgForPrefetch = apiConfig; // 闭包捕获（TS 在嵌套函数里无法缩窄 nullable）
+      const prefetchCount = task.imageCount || 1;
+      if (
+        !append &&
+        isImageEditMode &&
+        imageEditFiles.length > 0 &&
+        prefetchCount > 1 &&
+        !isDualSlotTryon &&
+        !forceEditsForMask &&
+        !isInpaintModel &&
+        cachedStratForPrefetch &&
+        (apiConfig.cachedImageEditStrategyFailures || 0) < 3 &&
+        cachedStratForPrefetch.endpointType === 'edits' &&
+        cachedStratForPrefetch.format === 'formdata' &&
+        !(cachedStratForPrefetch.extraParams && cachedStratForPrefetch.extraParams.__useMask === 'true')
+      ) {
+        const cachedEp = apiConfig.cachedImageEndpoint || '';
+        const prefetchEndpoint = cachedEp.includes('/images/edits')
+          ? cachedEp
+          : endpoints.find(e => e.includes('/images/edits')) || '';
+        if (prefetchEndpoint) {
+          const prefetchField = cachedStratForPrefetch.fieldName || 'image';
+          const prefetchExtra = cachedStratForPrefetch.extraParams || {};
+          let prefetchPrompt = String(task.prompt || '');
+          const pfDualInstr = buildDualSlotInstruction();
+          if (pfDualInstr) {
+            prefetchPrompt = pfDualInstr + prefetchPrompt;
+          } else if (imageEditFiles.length > 1) {
+            const pfLabels = Array.from({ length: imageEditFiles.length }, (_, k) => `参考图${k + 1}`).join('、');
+            prefetchPrompt = `[共 ${imageEditFiles.length} 张参考图：${pfLabels}，按顺序排列]\n${prefetchPrompt}`;
+          }
+          const pfColorSuffix = buildColorPreserveSuffix();
+          if (pfColorSuffix) prefetchPrompt += pfColorSuffix;
+
+          const pfConc = Math.min(width * height >= 3000000 ? 2 : 3, prefetchCount);
+          logger.info(`${debugPrefix} ⚡ 缓存策略命中 → 全并发：${prefetchCount} 张同时发出（edits/${prefetchField}，并发 ${pfConc}）`);
+          let pfCursor = 0;
+          const pfRun = async () => {
+            while (pfCursor < prefetchCount) {
+              const pfIdx = pfCursor++;
+              try {
+                const fd = new FormData();
+                imageEditFiles.forEach((f) => fd.append(prefetchField, f, f.name));
+                fd.append('prompt', prefetchPrompt);
+                fd.append('model', String(body.model || ''));
+                fd.append('n', '1');
+                if (body.size) fd.append('size', String(body.size));
+                if (body.quality) fd.append('quality', String(body.quality));
+                if (body.negative_prompt) fd.append('negative_prompt', String(body.negative_prompt));
+                if (body.background) fd.append('background', String(body.background));
+                if (body.complexity) fd.append('complexity', String(body.complexity));
+                if (body.output_format) fd.append('output_format', String(body.output_format));
+                if (body.output_compression !== undefined) fd.append('output_compression', String(body.output_compression));
+                // gpt-image 系官方 edits 不接受 strength，只有非 gpt-image 的多参考图场景才带
+                if (imageEditFiles.length > 1 && !modelLower.includes('gpt-image')) {
+                  fd.append('strength', String(cfgForPrefetch.imageEditStrength ?? 0.75));
+                }
+                for (const [k, v] of Object.entries(prefetchExtra)) {
+                  if (k.startsWith('__')) continue;
+                  fd.append(k, v);
+                }
+                const res = await fetchWithTimeout(prefetchEndpoint, {
+                  method: 'POST',
+                  mode: 'cors',
+                  headers: { 'Authorization': `Bearer ${cfgForPrefetch.apiKey}`, 'Accept': 'application/json' },
+                  body: fd,
+                });
+                const text = await res.text();
+                if (!res.ok) {
+                  logger.warn(`${debugPrefix} ⚡ 快路径 [${pfIdx + 1}/${prefetchCount}] 失败: HTTP ${res.status} ${String(text).slice(0, 300)}`);
+                  continue;
+                }
+                let data: any = null;
+                try { data = JSON.parse(text); } catch { /* ignore */ }
+                const parsed = parseImagesFromResponse(data, b64MimeForOutputFormat(body.output_format));
+                if (parsed.length > 0) {
+                  images.push(...parsed);
+                  successEndpoint = prefetchEndpoint;
+                  successFieldName = prefetchField;
+                  successMode = 'edits/formdata';
+                  pushPartialResults(images);
+                  logger.info(`${debugPrefix} ⚡ 快路径 [${pfIdx + 1}/${prefetchCount}] 成功 ${parsed.length} 张（已即时显示）`);
+                } else {
+                  logger.warn(`${debugPrefix} ⚡ 快路径 [${pfIdx + 1}/${prefetchCount}] 成功但未解析到图片，原文前400字:`, String(text).slice(0, 400));
+                }
+              } catch (e) {
+                logger.warn(`${debugPrefix} ⚡ 快路径 [${pfIdx + 1}/${prefetchCount}] 异常:`, String(e));
+              }
+            }
+          };
+          await Promise.all(Array.from({ length: pfConc }, () => pfRun()));
+          if (images.length > 0) {
+            endpointSucceeded = true;
+            logger.info(`${debugPrefix} ⚡ 全并发完成：${images.length}/${prefetchCount} 张成功`);
+          } else {
+            images = [];
+            logger.info(`${debugPrefix} ⚡ 全并发全部失败，回落到探路流程`);
+          }
+        }
+      }
+
       // 外层：遍历 endpoint（有缓存时只有 1 个）
       for (const endpoint of effectiveEndpoints) {
+        if (endpointSucceeded) break; // 快路径已拿到图片，跳过探路
         triedEndpoints++;
         // eslint-disable-next-line no-console
         logger.info(`${debugPrefix} 📡 尝试端点 [${triedEndpoints}/${endpoints.length}]:`, String(endpoint));
