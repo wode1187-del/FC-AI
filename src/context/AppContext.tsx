@@ -1201,7 +1201,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         // gpt-image-2.6 官方 n 上限 10：超出会被上游 400。仅对 2.6 生效（2 / 2.5 行为保持原样），
         // 剩余张数由下方"数量不足补齐"循环（每次 n=1）补足，最终张数仍等于用户请求数。
         const isGpt26PresetForN = presetKey === 'gpt-image-2.6-flare' || presetKey === 'gpt-image-2.6-sunburst';
-        if (isGpt26PresetForN && rawN > 10) {
+        // 【渠道能力记忆】该 API 已被证实 n 只支持 1（如 edits 对 n=2 回 400 "n currently supports 1 only"）：
+        // 主请求固定 n=1，剩余张数由下方「数量不足补齐」循环逐张并发补足，避免每次先失败一次
+        if (apiConfig.singleImageOnly && rawN > 1) {
+          body.n = 1;
+          logger.info(`${debugPrefix} ⚠️ 该渠道 n 仅支持 1：请求 ${rawN} 张 → 主请求 n=1，剩余由补齐循环完成`);
+        } else if (isGpt26PresetForN && rawN > 10) {
           body.n = 10;
           logger.info(`${debugPrefix} ⚠️ gpt-image-2.6 单次 n 上限 10：请求 ${rawN} → 单次发 10，剩余靠补齐循环完成`);
         } else {
@@ -2385,7 +2390,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
                       fd.append('prompt', promptText);
                     }
                     fd.append('model', String(variant.body.model || ''));
-                    if (variant.body.n !== undefined) fd.append('n', String(variant.body.n));
+                    if (variant.body.n !== undefined) {
+                      // edits 端点：多数中转/官方对 n>1 直接 400（"n currently supports 1 only"）。
+                      // 逐张 n=1 最稳，剩余张数由「数量不足补齐」循环并发补足——张数不减，只换调用形状。
+                      const nRequested = Number(variant.body.n);
+                      if (isEditEndpoint && nRequested > 1) {
+                        logger.info(`${debugPrefix}   🔁 edits 端点不发 n>1：本次 n=1（请求 ${nRequested} 张，剩余由补齐并发完成）`);
+                        fd.append('n', '1');
+                      } else {
+                        fd.append('n', String(variant.body.n));
+                      }
+                    }
                     if (variant.body.size) fd.append('size', String(variant.body.size));
                     if (variant.body.quality) fd.append('quality', String(variant.body.quality));
                     if (variant.body.negative_prompt) fd.append('negative_prompt', String(variant.body.negative_prompt));
@@ -2496,6 +2511,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
                       // 多图：images 数组字段；同时保留第一张用原字段名（部分API只认单图字段）
                       jsonBody.images = imageEditBase64List;
                       jsonBody[attempt.fieldName] = imageEditBase64List[0];
+                    }
+                    // edits 端点：与 FormData 分支一致，不发 n>1（上游常回 400 "n currently supports 1 only"），
+                    // 剩余张数由「数量不足补齐」循环并发补足
+                    if (isEditEndpoint && Number(jsonBody.n) > 1) {
+                      logger.info(`${debugPrefix}   🔁 edits 端点不发 n>1：本次 n=1（请求 ${String(jsonBody.n)} 张，剩余由补齐并发完成）`);
+                      jsonBody.n = 1;
                     }
                     // 图生图关键参数：mode + image_weight（只有attempt明确要求时才添加，避免第三方平台不支持导致失败）
                     if (isGenEndpoint && attempt.extraParams.mode) {
@@ -2618,6 +2639,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
                     // eslint-disable-next-line no-console
                     logger.info(`${debugPrefix}   ⚠️ 缓存策略失败，累计: ${failCount}/3`);
                   }
+                }
+
+                // 图生图 n>1 不被上游接受（如 edits 直接回 400 "n currently supports 1 only"）：
+                // 不当作致命错误 → 记录该渠道能力，改为 n=1 逐张（并发）生成，剩余张数由补齐循环完成，
+                // 避免"请求 2/3/4 张全部失败"。下次直接用 n=1 主请求，不再浪费一次失败请求。
+                const nRejectText = String(lastError || '');
+                if (
+                  isImageEditMode &&
+                  Number(body.n || 1) > 1 &&
+                  /n\s*(currently\s*)?supports?\s*(only\s*)?1|only\s*supports?\s*(n\s*=?\s*)?1|n\s*must\s*be\s*1|batch\s*size/i.test(nRejectText)
+                ) {
+                  logger.info(`${debugPrefix}   🎯 上游不接受 n>1（${nRejectText.slice(0, 140)}），改为 n=1 逐张生成`);
+                  updateApiConfig(apiConfig.id, { singleImageOnly: true });
+                  triedEndpoints = endpoints.length + 1;
+                  break;
                 }
 
                 // 内容安全策略拒绝（HTTP 451 / content safety / safety policy）等"重试必再被拒"的错误：
@@ -2951,6 +2987,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         }
 
         if (endpointSucceeded) break; // 跳出 endpoint 循环
+        // 已判定本次必须终止（n>1 不支持 / CORS / 内容安全 / 无渠道等，统一用 triedEndpoints 置顶标记），不再试下一个端点
+        if (triedEndpoints > endpoints.length) break;
       }
 
 
@@ -2979,12 +3017,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           ? { ...successVariantBody, n: 1 }
           : { ...bodyVariants[0].body, n: 1 };
 
-        for (let i = 0; i < remaining; i++) {
+        // 逐张 n=1 补齐（并发）：上游 n>1 支持参差，逐张最稳；并发只为缩短等待
+        const cfgForFill = apiConfig; // 闭包捕获（TS 在嵌套函数里无法缩窄 nullable）
+        let fillCursor = 0;
+        const runOneFill = async (): Promise<boolean> => {
+          const i = fillCursor++;
           let singleSuccess = false;
           try {
             let reqBody: BodyInit;
             const reqHeaders: Record<string, string> = {
-              'Authorization': `Bearer ${apiConfig.apiKey}`,
+              'Authorization': `Bearer ${cfgForFill.apiKey}`,
               'Accept': 'application/json',
             };
 
@@ -2996,7 +3038,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
             if (useImageEdit) {
               // 图生图补齐：使用缓存策略的字段名和格式（与主请求成功配置一致）
-              const strategy = apiConfig.cachedImageEditStrategy;
+              const strategy = cfgForFill.cachedImageEditStrategy;
               const fieldName = successFieldName || strategy?.fieldName || (isVarEndpoint ? 'image' : 'images');
               const format = successMode ? (successMode.includes('json') || successMode === 'chat' ? 'json' : 'formdata') : (strategy?.format || 'formdata');
               const extraParams = Object.keys(successExtraParams).length > 0 ? successExtraParams : (strategy?.extraParams || {});
@@ -3143,7 +3185,23 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           } catch (e) {
             logger.warn(`${debugPrefix}    补齐 [${i + 1}/${remaining}] 请求异常:`, String(e));
           }
-          if (!singleSuccess) break; // 一张都补不上了，停止后续补齐
+          return singleSuccess;
+        };
+        // 首张串行：先确认这套参数被上游接受，失败即停，避免 N 次无效请求重复扣费；成功后剩余张数并发补齐
+        const firstFillOk = await runOneFill();
+        if (firstFillOk && remaining - 1 > 0) {
+          const rest = remaining - 1;
+          const conc = Math.min(3, rest);
+          let cursor = 0;
+          let stopped = false;
+          const worker = async () => {
+            while (!stopped && cursor < rest) {
+              cursor++;
+              const ok = await runOneFill();
+              if (!ok) stopped = true;
+            }
+          };
+          await Promise.all(Array.from({ length: conc }, () => worker()));
         }
         logger.info(`${debugPrefix} 补齐完成，当前共 ${images.length} 张图片`);
       }
@@ -3160,7 +3218,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         // eslint-disable-next-line no-console
         logger.info(`${debugPrefix} 降级请求 n=1 变体数:`, String(singleVariants.length));
 
-        for (let i = 0; i < count; i++) {
+        // 每张独立请求（n=1）：首张串行验证参数，其余并发（最多 3 路），避免 N 张串行等待
+        const cfgForDegrade = apiConfig;
+        const runOneDegraded = async (i: number): Promise<boolean> => {
           let singleSuccess = false;
 
           for (const endpoint of endpoints) {
@@ -3175,7 +3235,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
               try {
                 let singleRequestBody: BodyInit;
                 const singleRequestHeaders: Record<string, string> = {
-                  'Authorization': `Bearer ${apiConfig.apiKey}`,
+                  'Authorization': `Bearer ${cfgForDegrade.apiKey}`,
                   'Accept': 'application/json',
                 };
                 const isSingleEditEndpoint =
@@ -3193,8 +3253,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
                 if (useSingleImageEdit) {
                   const fd = new FormData();
-                  // 使用已缓存的字段名，或 images 作为首选
-                  const singleFieldName = apiConfig.cachedImageEditField || 'images';
+                  // 字段名优先用主请求已验证成功的策略字段名（很多中转只认 image / images 其中一个），
+                  // 其次用历史缓存字段名，最后兜底 images
+                  const singleFieldName =
+                    cfgForDegrade.cachedImageEditStrategy?.fieldName ||
+                    cfgForDegrade.cachedImageEditField ||
+                    'images';
                   // 遍历所有参考图多次 append（标准多文件上传）
                   imageEditFiles.forEach((file, idx) => {
                     fd.append(singleFieldName, file, file.name);
@@ -3220,7 +3284,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
                   if (variant.body.quality) fd.append('quality', String(variant.body.quality));
                   if (variant.body.negative_prompt) fd.append('negative_prompt', String(variant.body.negative_prompt));
                   // 加入图生图强度参数
-                  const singleStrength = (apiConfig.imageEditStrength ?? 0.75).toString();
+                  const singleStrength = (cfgForDegrade.imageEditStrength ?? 0.75).toString();
                   if (endpoint.includes('/images/generations')) {
                     fd.append('mode', 'image-to-image');
                     fd.append('image_weight', singleStrength);
@@ -3306,12 +3370,25 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             }
             if (singleSuccess) break; // endpoint 成功，跳出 endpoint 循环
           }
-          if (!singleSuccess && images.length === 0) {
-            // 第一张就失败了，停止继续
-            break;
-          }
+          return singleSuccess;
+        };
+
+        // 首张串行：参数/端点不正确时只失败一次；成功后剩余张数并发补齐
+        const firstDegradedOk = await runOneDegraded(0);
+        if (firstDegradedOk && count > 1) {
+          const restCount = count - 1;
+          const conc = Math.min(3, restCount);
+          let cursor = 0;
+          let stopped = false;
+          const worker = async () => {
+            while (!stopped && cursor < restCount) {
+              const idx = cursor++;
+              const ok = await runOneDegraded(idx + 1);
+              if (!ok) stopped = true;
+            }
+          };
+          await Promise.all(Array.from({ length: conc }, () => worker()));
         }
-        // eslint-disable-next-line no-console
         logger.info(`${debugPrefix} 降级模式完成，共获得 ${images.length} 张图片`);
       }
 

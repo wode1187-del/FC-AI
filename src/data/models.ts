@@ -182,7 +182,11 @@ export interface IApiConfig {
   cachedImageBodyVariantIndex?: number;
   /** 图生图端点缓存连续失败次数（达到2次清除重新探测） */
   cachedImageEndpointFailures?: number;
-  /** 是否只支持单张返回（n>1时只返回1张），检测到后缓存，避免重复扣费 */
+  /**
+   * 该渠道 n 只能为 1（n>1 会被上游 400，如 "n currently supports 1 only"）。
+   * 命中后主请求固定发 n=1，剩余张数由「数量不足补齐」循环逐张并发补足；
+   * 由 generateTask 在图生图失败时自动置位（一次探测，长期记住）。
+   */
   singleImageOnly?: boolean;
 }
 
