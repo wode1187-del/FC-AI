@@ -3216,22 +3216,19 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           }
           return singleSuccess;
         };
-        // 首张串行：先确认这套参数被上游接受，失败即停，避免 N 次无效请求重复扣费；成功后剩余张数并发补齐
-        const firstFillOk = await runOneFill();
-        if (firstFillOk && remaining - 1 > 0) {
-          const rest = remaining - 1;
-          const conc = Math.min(3, rest);
-          let cursor = 0;
-          let stopped = false;
-          const worker = async () => {
-            while (!stopped && cursor < rest) {
-              cursor++;
-              const ok = await runOneFill();
-              if (!ok) stopped = true;
-            }
-          };
-          await Promise.all(Array.from({ length: conc }, () => worker()));
-        }
+        // 参数已由主请求验证过（successVariantBody 就是成功那一版），这里不再串行探路，直接并发补齐剩余张数。
+        // 4K/大图并发太高易被上游限流（429），大图走 2 路，常规走 3 路。
+        const conc = Math.min(width * height >= 3000000 ? 2 : 3, remaining);
+        let cursor = 0;
+        let stopped = false;
+        const worker = async () => {
+          while (!stopped && cursor < remaining) {
+            cursor++;
+            const ok = await runOneFill();
+            if (!ok) stopped = true;
+          }
+        };
+        await Promise.all(Array.from({ length: conc }, () => worker()));
         logger.info(`${debugPrefix} 补齐完成，当前共 ${images.length} 张图片`);
       }
 
