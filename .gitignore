@@ -69,3 +69,7 @@ deploy/nas/*.zip
 
 .devlog.txt
 
+
+# NAS 版本归档包（各 97MB，仅本地保留，不入库）
+deploy/nas/releases/*.zip
+
