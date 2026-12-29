@@ -1038,9 +1038,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     };
 
     // 超时保护：图生图/4K大图可能需要较长时间，放宽到5分钟
-    // gpt-image-2.6 高质量/4K 出图可能耗时数分钟，官方建议客户端超时 600s；其他模型维持 5 分钟。
+    // gpt-image-2 全系（2 / 2.5 / 2.6）出 4K+High 单张实测常需 3~5 分钟，官方建议客户端超时 600s；
+    // 若按 300s 截断，前端会先 abort → 图看不到但上游已扣费（"扣费成功却没显示"即此形态）。其他模型维持 5 分钟。
     const _modelLowerForTimeout = (task.model || '').toLowerCase();
-    const GENERATE_TIMEOUT_MS = _modelLowerForTimeout.includes('gpt-image-2.6') ? 600000 : 300000;
+    const GENERATE_TIMEOUT_MS = _modelLowerForTimeout.includes('gpt-image-2') ? 600000 : 300000;
         const fetchWithTimeout = (url: string, init: RequestInit = {}): Promise<Response> => {
       const controller = new AbortController();
       const timeoutId = window.setTimeout(() => controller.abort(), GENERATE_TIMEOUT_MS);
@@ -1153,6 +1154,27 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const sizeStr = `${width}x${height}`;
       // eslint-disable-next-line no-console
       logger.info(`${debugPrefix} 解析出的尺寸:`, String({ width, height, sizeStr }));
+
+      // ===== 逐张落库：每成功一张就立刻写回任务结果 =====
+      // 多张生成时剩余张数靠"逐张请求"补足，若等全部补齐才写回，用户会觉得"一张已扣费成功却一直不显示"。
+      // 这里把当前已拿到的图片即时写入任务（id 以 partial_ 开头，收尾时会被完整结果替换，不产生重复）。
+      const pushPartialResults = (urls: string[]) => {
+        if (urls.length === 0) return;
+        setTasks(prev => prev.map(t => {
+          if (t.id !== taskId) return t;
+          const kept = t.results.filter(r => !String(r.id).startsWith('partial_'));
+          const added = urls.map((url, i) => ({
+            id: `partial_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 6)}`,
+            url,
+            model: task.model,
+            prompt: task.prompt,
+            createdAt: Date.now(),
+            width,
+            height,
+          }));
+          return { ...t, results: [...kept, ...added] };
+        }));
+      };
 
       // 检查是否是"自适应尺寸"，如果是则不传 size
       let isAutoSize = task.ratio.includes('自适应') || task.ratio.includes('自动') || task.ratio.includes('自由尺寸') || task.ratio.includes('由模型决定');
@@ -2903,6 +2925,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
              if (parsedImages.length > 0) {
               images = parsedImages;
               successEndpoint = endpoint;
+              pushPartialResults(images); // 第 1 张立即显示，不必等补齐完成
               // 2.6：记录 usage / revised_prompt（仅 2.6，其他模型不动）
               if (_isGpt26Task) {
                 addUsage((data as any)?.usage);
@@ -3174,16 +3197,22 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
               if (parsed.length > 0) {
                 images.push(...parsed);
                 singleSuccess = true;
+                pushPartialResults(images); // 逐张即时显示
                 if (_isGpt26Task) addUsage((data as any)?.usage);
                 logger.info(`${debugPrefix}    补齐 [${i + 1}/${remaining}] 成功，返回 ${parsed.length} 张`);
               } else {
-                logger.warn(`${debugPrefix}    补齐 [${i + 1}/${remaining}] 响应成功但未解析到图片`);
+                logger.warn(`${debugPrefix}    补齐 [${i + 1}/${remaining}] 响应成功但未解析到图片，原文前400字:`, String(text).slice(0, 400));
               }
             } else {
-              logger.warn(`${debugPrefix}    补齐 [${i + 1}/${remaining}] 失败: HTTP ${res.status}`);
+              const errText = await res.text().catch(() => '');
+              logger.warn(`${debugPrefix}    补齐 [${i + 1}/${remaining}] 失败: HTTP ${res.status} ${String(errText).slice(0, 400)}`);
             }
           } catch (e) {
-            logger.warn(`${debugPrefix}    补齐 [${i + 1}/${remaining}] 请求异常:`, String(e));
+            if (e instanceof Error && e.name === 'AbortError') {
+              logger.warn(`${debugPrefix}    补齐 [${i + 1}/${remaining}] 超时（已等 ${GENERATE_TIMEOUT_MS / 1000}s）：上游可能已出图并扣费，请到 API 后台核对后再决定是否重试`);
+            } else {
+              logger.warn(`${debugPrefix}    补齐 [${i + 1}/${remaining}] 请求异常:`, String(e));
+            }
           }
           return singleSuccess;
         };
@@ -3346,6 +3375,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
                    images.push(...parsedImages);
                    singleSuccess = true;
                    successEndpoint = endpoint;
+                   pushPartialResults(images); // 逐张即时显示
                    // eslint-disable-next-line no-console
                    logger.info(`${debugPrefix}   降级 [${i + 1}/${count}] 解析到 ${parsedImages.length} 张图片`);
                    break;
@@ -3449,6 +3479,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       if (images.length !== expectedCount) {
         // eslint-disable-next-line no-console
         logger.warn(`${debugPrefix} ⚠️ 数量不一致: 请求 n=${expectedCount}，实际返回 ${images.length} 张`);
+        // 部分成功也要明确告知，避免用户以为"整批都没出来"
+        if (images.length > 0 && images.length < expectedCount) {
+          toast.info(`已生成 ${images.length}/${expectedCount} 张，剩余张数未返回（多为补齐超时或渠道限并发），已成功的图片已保留`);
+        }
       }
 
       // 截取前 n 张图片（有些 API 可能忽略 n 参数，返回默认数量）
@@ -3552,7 +3586,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       if (_isGpt26Task && revisedPromptForTask) gpt26UsageUpdate.revisedPrompt = revisedPromptForTask;
       setTasks(prev => prev.map(t => {
         if (t.id === taskId) {
-          const combinedResults = append ? [...t.results, ...newResults] : newResults;
+          const combinedResults = append
+            ? [...t.results.filter(r => !String(r.id).startsWith('partial_')), ...newResults]
+            : newResults;
           return {
             ...t,
             ...gpt26UsageUpdate,
@@ -3601,6 +3637,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
       setTasks(prev => prev.map(t => t.id === taskId ? {
         ...t,
+        // 失败时清掉逐张写回的临时结果，避免残留"幽灵图"
+        results: t.results.filter(r => !String(r.id).startsWith('partial_')),
         status: 'failed',
         errorMsg: displayError,
         completedAt: Date.now(),
